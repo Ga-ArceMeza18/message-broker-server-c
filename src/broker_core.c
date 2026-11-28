@@ -481,12 +481,25 @@ static int broker_notify_isr(broker_t *broker, topic_t *topic, partition_t *part
         return broker_apply_isr_update(broker, broker->rank, &update);
     }
 
-    mpi_outgoing_t outgoing = {0};
-    outgoing.dest = BROKER_COORDINATOR_RANK;
-    outgoing.tag = BROKER_TAG_ISR_UPDATE;
-    outgoing.metadata = update;
+    if (!broker->mpi_active || BROKER_COORDINATOR_RANK >= broker->world_size) {
+        return -1;
+    }
 
-    return outbox_push_message(broker, &outgoing);
+    pthread_mutex_lock(&broker->outbox_lock);
+
+    if (broker->outbox_count >= BROKER_OUTBOX_CAPACITY) {
+        pthread_mutex_unlock(&broker->outbox_lock);
+        return -1;
+    }
+
+    mpi_outgoing_t *item = &broker->outbox[broker->outbox_count++];
+    item->dest = BROKER_COORDINATOR_RANK;
+    item->tag = BROKER_TAG_ISR_UPDATE;
+    item->metadata = update;
+
+    pthread_mutex_unlock(&broker->outbox_lock);
+
+    return 0;
 }
 
 // Elige y aplica nuevos lideres para las particiones afectadas.
@@ -557,7 +570,7 @@ static void broker_elect_leaders(broker_t *broker, int failed_rank) {
             // Liberar el rwlock antes de aplicar la actualizacion.
             pthread_rwlock_unlock(&broker->cluster_metadata->lock);
 
-            int rc = broker_apply_leader_change(broker, &update);
+            int rc = broker_apply_metadata_change(broker, &update);
 
             pthread_rwlock_rdlock(&broker->cluster_metadata->lock);
 
