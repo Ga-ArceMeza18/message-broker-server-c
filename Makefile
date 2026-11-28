@@ -63,5 +63,9 @@ run: build/brokerd
 	mpirun -np 3 ./build/brokerd 9000 data
 
 clean:
-	rm -rf build data
-.PHONY: all test run clean
+	rm -rf build
+
+clean-data:
+	rm -rf data
+
+.PHONY: all test run clean clean-data
