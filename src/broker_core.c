@@ -299,7 +299,7 @@ static void metadata_tracking_ack(broker_t *broker, uint64_t version, int status
 }
 
 
-// Solicita el envío de un heartbeat mediante la cola MPI.
+// Solicita el envio de un heartbeat mediante la cola MPI.
 static void broker_send_heartbeat(int dest_rank, void *ctx) {
     broker_t *broker = ctx;
 
@@ -307,9 +307,12 @@ static void broker_send_heartbeat(int dest_rank, void *ctx) {
         return;
     }
 
-    // Solo el hilo MPI ejecutará MPI_Send.
-    // Si la cola está llena, se descarta este heartbeat.
-    // El siguiente intervalo permitirá reintentarlo.
+    // Un broker pausado simula estar fuera de servicio.
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        return;
+    }
+
+    // Solo el hilo MPI ejecutara MPI_Send.
     (void)send_control(broker, dest_rank, BROKER_TAG_HEARTBEAT);
 }
 
@@ -353,12 +356,82 @@ static void broker_update_replica_sync(broker_t *broker, int rank, bool in_sync)
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
-// Se ejecuta cuando el detector considera caído un broker.
+// Busca candidatos para las particiones cuyo lider ha caido.
+static void broker_elect_leaders(broker_t *broker, int failed_rank) {
+    if (!broker || !broker->cluster_metadata ||
+        !broker->failure_detector_initialized) {
+        return;
+    }
+
+    // Solo el coordinador puede decidir cambios de metadata.
+    if (broker->rank != BROKER_COORDINATOR_RANK) {
+        return;
+    }
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        return;
+    }
+
+    if (broker->world_size <= 0 || broker->world_size > FD_MAX_BROKERS ||
+        failed_rank < 0 || failed_rank >= broker->world_size) {
+        return;
+    }
+
+    bool available[FD_MAX_BROKERS] = {false};
+
+    pthread_mutex_lock(&broker->topic_lock);
+
+    // Obtener los brokers disponibles.
+    for (int rank = 0; rank < broker->world_size; rank++) {
+        available[rank] = rank == broker->rank ||
+            !failure_detector_is_down(&broker->failure_detector, rank);
+    }
+
+    available[failed_rank] = false;
+
+    pthread_rwlock_rdlock(&broker->cluster_metadata->lock);
+
+    for (int t = 0; t < broker->cluster_metadata->num_topics; t++) {
+        topic_t *topic = broker->cluster_metadata->topics[t];
+
+        for (int p = 0; p < topic->num_partitions; p++) {
+            partition_t *partition = &topic->partitions[p];
+
+            // Solo evaluar las particiones afectadas.
+            if (partition->leader_rank != failed_rank) {
+                continue;
+            }
+
+            int new_leader = select_partition_leader(partition, available, broker->world_size);
+
+            if (new_leader < 0) {
+                fprintf(stderr, "[broker %d] Sin candidato para %s/%d\n",
+                    broker->rank, topic->name, partition->partition_id);
+                continue;
+            }
+
+            fprintf(stderr, "[broker %d] Eleccion de lider para %s/%d: %d -> %d (candidato)\n",
+                broker->rank, topic->name, partition->partition_id, failed_rank, new_leader);
+        }
+    }
+
+    pthread_rwlock_unlock(&broker->cluster_metadata->lock);
+    pthread_mutex_unlock(&broker->topic_lock);
+}
+
+// Se ejecuta cuando el detector considera caido un broker.
 static void broker_peer_down(int rank, void *ctx) {
     broker_t *broker = ctx;
-    if (!broker) return;
+
+    if (!broker) {
+        return;
+    }
+
     fprintf(stderr, "[broker %d] Broker %d marcado como caido\n", broker->rank, rank);
     broker_update_replica_sync(broker, rank, false);
+
+    // Iniciar la eleccion para las particiones afectadas.
+    broker_elect_leaders(broker, rank);
 }
 
 // Solicita la sincronización de todas las particiones locales de un líder remoto.

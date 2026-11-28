@@ -61,4 +61,8 @@ int cluster_metadata_save(cluster_metadata_t *m, const char *storage_path);
 // Retorna 0 si se recuperaron, 1 si no existe el archivo y -1 si ocurre un error.
 int cluster_metadata_load(cluster_metadata_t *m, const char *storage_path);
 
+// Selecciona un nuevo lider entre las replicas disponibles del ISR.
+// Retorna el rank seleccionado o -1 si no existe un candidato.
+int select_partition_leader(const partition_t *partition, const bool *available, int num_brokers);
+
 #endif

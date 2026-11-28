@@ -206,10 +206,12 @@ int apply_update(cluster_metadata_t *m, const metadata_update_t *u) {
     case MD_LEADER_CHANGE: {
         topic_t *t = find_locked(m, u->topic);
         partition_t *p = t ? topic_get_partition(t, u->partition_id) : NULL;
-        if (p && u->leader_rank >= 0) {
+
+        if (p && partition_is_replica(p, u->leader_rank)) {
             p->leader_rank = u->leader_rank;
             rc = 0;
         }
+
         break;
     }
 
@@ -506,5 +508,44 @@ int cluster_metadata_load(cluster_metadata_t *m, const char *storage_path) {
         fclose(file);
         cluster_metadata_destroy(&recovered);
 
-    return rc;
+    return rc;    
+}
+
+int select_partition_leader(const partition_t *partition, const bool *available, int num_brokers) {
+    if (!partition || !available || num_brokers <= 0) {
+        return -1;
+    }
+
+    int selected = -1;
+
+    for (int i = 0; i < partition->num_replicas; i++) {
+        int rank = partition->isr_ranks[i];
+
+        // Ignorar posiciones vacias o ranks invalidos.
+        if (rank < 0 || rank >= num_brokers) {
+            continue;
+        }
+
+        // Ignorar el lider anterior.
+        if (rank == partition->leader_rank) {
+            continue;
+        }
+
+        // El candidato debe pertenecer al conjunto de replicas.
+        if (!partition_is_replica(partition, rank)) {
+            continue;
+        }
+
+        // Ignorar brokers no disponibles.
+        if (!available[rank]) {
+            continue;
+        }
+
+        // Seleccion determinista del menor rank.
+        if (selected == -1 || rank < selected) {
+            selected = rank;
+        }
+    }
+
+    return selected;
 }
