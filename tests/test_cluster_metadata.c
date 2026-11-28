@@ -32,19 +32,40 @@ int main(void) {
     assert(m.num_topics == 21 && m.version == 21);
     assert(find_topic(&m, "t19") != NULL);
 
-    /* apply_update: cambio de líder */
+    /* apply_update: cambio de lider invalido */
     metadata_update_t u;
     memset(&u, 0, sizeof u);
-    u.version = 22; u.type = MD_LEADER_CHANGE;
-    strcpy(u.topic, "pedidos"); u.partition_id = 0; u.leader_rank = 2;
+
+    u.version = 22;
+    u.type = MD_LEADER_CHANGE;
+    strcpy(u.topic, "pedidos");
+    u.partition_id = 0;
+    u.leader_rank = 2;
+
+    // El broker 2 no pertenece a las replicas de la particion 0.
+    assert(apply_update(&m, &u) == -1);
+    assert(topic_get_partition(t, 0)->leader_rank == 0);
+    assert(m.version == 21);
+
+    /* apply_update: cambio de lider valido */
+    u.leader_rank = 1;
+    u.isr[0] = 1;
+    u.isr_count = 1;
+
     assert(apply_update(&m, &u) == 0);
-    assert(topic_get_partition(t, 0)->leader_rank == 2);
+    assert(topic_get_partition(t, 0)->leader_rank == 1);
+    assert(topic_get_partition(t, 0)->isr_ranks[0] == 1);
+    assert(topic_get_partition(t, 0)->isr_ranks[1] == -1);
     assert(m.version == 22);
 
     /* update obsoleto se ignora */
-    u.leader_rank = 1;
+    u.leader_rank = 0;
+    u.isr[0] = 0;
+
     assert(apply_update(&m, &u) == 1);
-    assert(topic_get_partition(t, 0)->leader_rank == 2);
+    assert(topic_get_partition(t, 0)->leader_rank == 1);
+    assert(topic_get_partition(t, 0)->isr_ranks[0] == 1);
+    assert(m.version == 22);
 
     /* ISR se reduce */
     memset(&u, 0, sizeof u);
