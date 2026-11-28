@@ -356,7 +356,48 @@ static void broker_update_replica_sync(broker_t *broker, int rank, bool in_sync)
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
-// Busca candidatos para las particiones cuyo lider ha caido.
+// Aplica, persiste y propaga un cambio de lider.
+// Debe ejecutarse con topic_lock adquirido y sin adquirir previamente
+// el rwlock de cluster_metadata.
+static int broker_apply_leader_change(broker_t *broker, const metadata_update_t *update) {
+    int rc = apply_update(broker->cluster_metadata, update);
+
+    if (rc != 0) {
+        fprintf(stderr, "[broker %d] Error aplicando cambio de lider\n", broker->rank);
+        return -1;
+    }
+
+    // Actualizar los roles de los logs locales.
+    if (partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank) != 0) {
+        fprintf(stderr, "[broker %d] Error actualizando roles de particiones\n", broker->rank);
+        return -1;
+    }
+
+    // Persistir la nueva version de los metadatos.
+    if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
+        fprintf(stderr, "[broker %d] Error persistiendo cambio de lider\n", broker->rank);
+        return -1;
+    }
+
+    // Registrar los ACK esperados.
+    if (metadata_tracking_start(broker, update->version) != 0) {
+        fprintf(stderr, "[broker %d] Error registrando seguimiento de metadata\n", broker->rank);
+        return -1;
+    }
+
+    // Propagar el cambio a todos los brokers.
+    if (broadcast_metadata(broker, update) != 0) {
+        fprintf(stderr, "[broker %d] Error propagando cambio de lider\n", broker->rank);
+        return -1;
+    }
+
+    fprintf(stderr, "[broker %d] Nuevo lider de %s/%d: broker %d (metadata v%llu)\n",
+        broker->rank, update->topic, update->partition_id, update->leader_rank, (unsigned long long)update->version);
+
+    return 0;
+}
+
+// Elige y aplica nuevos lideres para las particiones afectadas.
 static void broker_elect_leaders(broker_t *broker, int failed_rank) {
     if (!broker || !broker->cluster_metadata ||
         !broker->failure_detector_initialized) {
@@ -378,7 +419,6 @@ static void broker_elect_leaders(broker_t *broker, int failed_rank) {
     }
 
     bool available[FD_MAX_BROKERS] = {false};
-
     pthread_mutex_lock(&broker->topic_lock);
 
     // Obtener los brokers disponibles.
@@ -388,7 +428,6 @@ static void broker_elect_leaders(broker_t *broker, int failed_rank) {
     }
 
     available[failed_rank] = false;
-
     pthread_rwlock_rdlock(&broker->cluster_metadata->lock);
 
     for (int t = 0; t < broker->cluster_metadata->num_topics; t++) {
@@ -410,8 +449,31 @@ static void broker_elect_leaders(broker_t *broker, int failed_rank) {
                 continue;
             }
 
-            fprintf(stderr, "[broker %d] Eleccion de lider para %s/%d: %d -> %d (candidato)\n",
-                broker->rank, topic->name, partition->partition_id, failed_rank, new_leader);
+            metadata_update_t update = {0};
+
+            update.version = broker->cluster_metadata->version + 1;
+            update.type = MD_LEADER_CHANGE;
+            update.partition_id = partition->partition_id;
+            update.leader_rank = new_leader;
+
+            snprintf(update.topic, sizeof(update.topic), "%s", topic->name);
+
+            // Inicialmente solo el nuevo lider pertenece al ISR.
+            update.isr[0] = new_leader;
+            update.isr_count = 1;
+
+            // Liberar el rwlock antes de aplicar la actualizacion.
+            pthread_rwlock_unlock(&broker->cluster_metadata->lock);
+
+            int rc = broker_apply_leader_change(broker, &update);
+
+            pthread_rwlock_rdlock(&broker->cluster_metadata->lock);
+
+            if (rc != 0) {
+                pthread_rwlock_unlock(&broker->cluster_metadata->lock);
+                pthread_mutex_unlock(&broker->topic_lock);
+                return;
+            }
         }
     }
 

@@ -207,10 +207,41 @@ int apply_update(cluster_metadata_t *m, const metadata_update_t *u) {
         topic_t *t = find_locked(m, u->topic);
         partition_t *p = t ? topic_get_partition(t, u->partition_id) : NULL;
 
-        if (p && partition_is_replica(p, u->leader_rank)) {
-            p->leader_rank = u->leader_rank;
-            rc = 0;
+        if (!p || !partition_is_replica(p, u->leader_rank)) {
+            break;
         }
+
+        // Validar el nuevo ISR cuando se incluye en la actualizacion.
+        if (u->isr_count != 0) {
+            if (validate_isr(u) != 0 || u->isr_count > p->num_replicas) {
+                break;
+            }
+
+            bool valid = true;
+            bool leader_in_isr = false;
+
+            for (int i = 0; i < u->isr_count; i++) {
+                if (!partition_is_replica(p, u->isr[i])) {
+                    valid = false;
+                    break;
+                }
+
+                if (u->isr[i] == u->leader_rank) {
+                    leader_in_isr = true;
+                }
+            }
+
+            if (!valid || !leader_in_isr) {
+                break;
+            }
+
+            for (int i = 0; i < p->num_replicas; i++) {
+                p->isr_ranks[i] = (i < u->isr_count) ? u->isr[i] : -1;
+            }
+        }
+        
+        p->leader_rank = u->leader_rank;
+        rc = 0;
 
         break;
     }
