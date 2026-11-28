@@ -930,15 +930,18 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
                 rc = apply_update(broker->cluster_metadata, &update);
 
-                if (rc == 0) {
+                if (rc >= 0) {
                     if (partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank) != 0) {
                         fprintf(stderr, "[broker %d] Error abriendo logs del topic %s\n", broker->rank, update.topic);
                         rc = -1;
+
+                    } else if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
+                        fprintf(stderr, "[broker %d] Error persistiendo metadata version %llu\n", broker->rank, (unsigned long long)update.version);
+                        rc = -1;
                     }
-                } else if (rc < 0) {
+                } else {
                     fprintf(stderr, "[broker %d] Error aplicando metadata version %llu\n", broker->rank, (unsigned long long)update.version);
                 }
-
             } else {
                 fprintf(stderr, "[broker %d] Metadata rechazada desde broker %d\n", broker->rank, status.MPI_SOURCE);
             }
@@ -1075,7 +1078,11 @@ static void handle_create_topic(broker_t *broker, const request_t *request, resp
     if (rc != 0) {
         response->status = PROTO_STATUS_ERR;
         snprintf(response->text_info, sizeof(response->text_info), "%s: topic metadata created, storage open failed", ERR_IO_ERROR);
-    
+
+    } else if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
+        response->status = PROTO_STATUS_ERR;
+        snprintf(response->text_info, sizeof(response->text_info), "%s: metadata persistence failed", ERR_IO_ERROR);
+
     } else {
         metadata_update_t update = {0};
 
@@ -2087,6 +2094,21 @@ int broker_run(broker_t *broker) {
         goto fail;
     }
 
+    // Recuperar los metadatos persistidos del cluster.
+    int load_rc = cluster_metadata_load(broker->cluster_metadata, broker->storage_path);
+
+    if (load_rc < 0) {
+        fprintf(stderr, "[broker %d] Error recuperando metadatos locales\n", broker->rank);
+        goto fail;
+    }
+
+    if (load_rc == 0) {
+        fprintf(stderr, "[broker %d] Metadatos recuperados: version %llu, %d topics\n",
+            broker->rank,
+            (unsigned long long)broker->cluster_metadata->version,
+            broker->cluster_metadata->num_topics);
+    }
+
     broker->request_queue = malloc(sizeof *broker->request_queue);
     if (broker->request_queue == NULL) {
         goto fail;
@@ -2141,6 +2163,15 @@ int broker_run(broker_t *broker) {
 
         if (failure_detector_start(&broker->failure_detector) != 0) {
             goto fail;
+        }
+
+        // Solicitar sincronizacion de las particiones recuperadas.
+        if (load_rc == 0) {
+            for (int rank = 0; rank < broker->world_size; rank++) {
+                if (rank != broker->rank) {
+                    broker_request_replica_sync(broker, rank);
+                }
+            }
         }
     }
 
