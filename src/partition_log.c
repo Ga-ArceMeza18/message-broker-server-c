@@ -1123,6 +1123,23 @@ log_status_t log_set_replica_in_sync(partition_log_t* log, int replica, bool in_
     return status;
 }
 
+bool log_replica_is_in_sync(partition_log_t *log, int replica) {
+    if (!log) {
+        return false;
+    }
+
+    pthread_mutex_lock(&log->lock);
+
+    bool result = log->is_leader &&
+        replica >= 0 &&
+        replica < log->num_replicas &&
+        log->replica_in_sync[replica];
+
+    pthread_mutex_unlock(&log->lock);
+
+    return result;
+}
+
 bool log_all_replicas_in_sync(partition_log_t *log) {
     if (log == NULL) return false;
 

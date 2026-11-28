@@ -36,13 +36,49 @@ static int is_local_replica(const topic_t *topic, const partition_t *partition, 
     return 0;
 }
 
+// Actualiza el rol de un log existente cuando cambia su lider.
+static int update_partition_role(partition_t *partition, int local_rank) {
+    if (!partition->log) {
+        return -1;
+    }
+
+    bool should_be_leader = partition_is_leader(partition, local_rank);
+    bool was_leader = log_is_leader(partition->log);
+
+    // El rol no ha cambiado.
+    if (should_be_leader == was_leader) {
+        return 0;
+    }
+
+    // El antiguo lider pasa a ser seguidor.
+    if (!should_be_leader) {
+        log_set_follower(partition->log);
+        return 0;
+    }
+
+    // Promover la replica a lider.
+    if (log_set_leader(partition->log, partition->num_replicas - 1) != LOG_OK) {
+        return -1;
+    }
+
+    // Inicialmente ninguna replica remota esta confirmada.
+    // Cada replica debera sincronizarse con el nuevo lider.
+    for (int i = 0; i < partition->num_replicas - 1; i++) {
+        if (log_set_replica_in_sync(partition->log, i, false) != LOG_OK) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
 static int open_partition(partition_t *partition, const topic_t *topic, const char *topic_path, int local_rank) {
     if (!is_local_replica(topic, partition, local_rank)) {
         return 0;
     }
 
     if (partition->log != NULL) {
-        return 0;
+        return update_partition_role(partition, local_rank);
     }
 
     int needed = snprintf(NULL, 0, "%s/partition-%d", topic_path, partition->partition_id);
