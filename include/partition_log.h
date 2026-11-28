@@ -87,6 +87,9 @@ log_status_t log_replica_progress(partition_log_t *log, int replica, long *end_o
 // En el líder. Saca o mete una réplica del conjunto de réplicas sincronizadas
 log_status_t log_set_replica_in_sync(partition_log_t* log, int replica, bool in_sync);
 
+// En el líder. Devuelve true si la réplica está sincronizada
+bool log_replica_is_in_sync(partition_log_t *log, int replica);
+
 // En el líder. Devuelve true si todas las réplicas están sincronizadas
 bool log_all_replicas_in_sync(partition_log_t *log);
 

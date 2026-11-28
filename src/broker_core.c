@@ -316,50 +316,63 @@ static void broker_send_heartbeat(int dest_rank, void *ctx) {
     (void)send_control(broker, dest_rank, BROKER_TAG_HEARTBEAT);
 }
 
+static int broker_notify_isr(broker_t *broker, topic_t *topic, partition_t *partition);
+
 // Actualiza el estado de sincronización de un broker remoto en todos los logs locales.
 static void broker_update_replica_sync(broker_t *broker, int rank, bool in_sync) {
-    if (!broker || !broker->cluster_metadata) return;
+    if (!broker || !broker->cluster_metadata) {
+        return;
+    }
 
     pthread_mutex_lock(&broker->topic_lock);
-    pthread_rwlock_rdlock(&broker->cluster_metadata->lock);
 
     for (int t = 0; t < broker->cluster_metadata->num_topics; t++) {
         topic_t *topic = broker->cluster_metadata->topics[t];
 
-        if (!topic) continue;
+        if (!topic) {
+            continue;
+        }
 
         for (int p = 0; p < topic->num_partitions; p++) {
             partition_t *partition = &topic->partitions[p];
 
-            if (partition->leader_rank != broker->rank || !partition->log) continue;
+            if (partition->leader_rank != broker->rank || !partition->log) {
+                continue;
+            }
 
             int replica_index = 0;
 
             for (int r = 0; r < topic->replication_factor; r++) {
                 int replica_rank = partition->replica_ranks[r];
 
-                if (replica_rank == broker->rank) continue;
+                if (replica_rank == broker->rank) {
+                    continue;
+                }
 
                 if (replica_rank == rank) {
+                    bool previous = log_replica_is_in_sync(partition->log, replica_index);
+
                     if (log_set_replica_in_sync(partition->log, replica_index, in_sync) != LOG_OK) {
                         fprintf(stderr, "[broker %d] Error actualizando ISR de replica %d\n", broker->rank, rank);
+
+                    } else if (previous != in_sync) {
+                        if (broker_notify_isr(broker, topic, partition) != 0) {
+                            fprintf(stderr, "[broker %d] Error notificando cambio del ISR\n", broker->rank);
+                        }
                     }
                     break;
                 }
-
                 replica_index++;
             }
         }
     }
-
-    pthread_rwlock_unlock(&broker->cluster_metadata->lock);
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
 // Aplica, persiste y propaga un cambio de lider.
 // Debe ejecutarse con topic_lock adquirido y sin adquirir previamente
 // el rwlock de cluster_metadata.
-static int broker_apply_leader_change(broker_t *broker, const metadata_update_t *update) {
+static int broker_apply_metadata_change(broker_t *broker, const metadata_update_t *update) {
     int rc = apply_update(broker->cluster_metadata, update);
 
     if (rc != 0) {
@@ -391,10 +404,89 @@ static int broker_apply_leader_change(broker_t *broker, const metadata_update_t 
         return -1;
     }
 
-    fprintf(stderr, "[broker %d] Nuevo lider de %s/%d: broker %d (metadata v%llu)\n",
-        broker->rank, update->topic, update->partition_id, update->leader_rank, (unsigned long long)update->version);
+    fprintf(stderr, "[broker %d] Metadata actualizada para %s/%d: tipo %d, version %llu\n", broker->rank, update->topic, update->partition_id, update->type, (unsigned long long)update->version);
 
     return 0;
+}
+
+// Aplica una notificacion de cambio del ISR.
+// Debe ejecutarse con topic_lock adquirido.
+static int broker_apply_isr_update(broker_t *broker, int source, metadata_update_t *update) {
+    if (broker->rank != BROKER_COORDINATOR_RANK || update->type != MD_ISR_CHANGE) {
+        return -1;
+    }
+
+    topic_t *topic = find_topic(broker->cluster_metadata, update->topic);
+    partition_t *partition = topic ? topic_get_partition(topic, update->partition_id) : NULL;
+
+    // Solo el lider actual puede informar cambios del ISR.
+    if (!partition || partition->leader_rank != source) {
+        return -1;
+    }
+
+    if (update->isr_count <= 0 || update->isr_count > partition->num_replicas) {
+        return -1;
+    }
+
+    // Evitar generar versiones por actualizaciones repetidas.
+    bool changed = false;
+
+    for (int i = 0; i < partition->num_replicas; i++) {
+        int rank = (i < update->isr_count) ? update->isr[i] : -1;
+
+        if (partition->isr_ranks[i] != rank) {
+            changed = true;
+            break;
+        }
+    }
+
+    if (!changed) {
+        return 0;
+    }
+
+    update->version = broker->cluster_metadata->version + 1;
+    return broker_apply_metadata_change(broker, update);
+}
+
+// Notifica al coordinador el ISR real de una particion.
+// Debe ejecutarse con topic_lock adquirido.
+static int broker_notify_isr(broker_t *broker, topic_t *topic, partition_t *partition) {
+    if (!partition->log || partition->leader_rank != broker->rank) {
+        return -1;
+    }
+
+    metadata_update_t update = {0};
+    update.type = MD_ISR_CHANGE;
+    update.partition_id = partition->partition_id;
+    update.leader_rank = broker->rank;
+    snprintf(update.topic, sizeof(update.topic), "%s", topic->name);
+    int replica_index = 0;
+
+    for (int i = 0; i < partition->num_replicas; i++) {
+        int rank = partition->replica_ranks[i];
+
+        if (rank == broker->rank) {
+            update.isr[update.isr_count++] = rank;
+            continue;
+        }
+
+        if (log_replica_is_in_sync(partition->log, replica_index)) {
+            update.isr[update.isr_count++] = rank;
+        }
+
+        replica_index++;
+    }
+
+    if (broker->rank == BROKER_COORDINATOR_RANK) {
+        return broker_apply_isr_update(broker, broker->rank, &update);
+    }
+
+    mpi_outgoing_t outgoing = {0};
+    outgoing.dest = BROKER_COORDINATOR_RANK;
+    outgoing.tag = BROKER_TAG_ISR_UPDATE;
+    outgoing.metadata = update;
+
+    return outbox_push_message(broker, &outgoing);
 }
 
 // Elige y aplica nuevos lideres para las particiones afectadas.
@@ -634,8 +726,8 @@ static void mpi_flush_outbox(broker_t *broker) {
     pthread_mutex_unlock(&broker->outbox_lock);
 
     for (int i = 0; i < count; i++) {
-        if (pending[i].tag == BROKER_TAG_METADATA) {
-            MPI_Send(&pending[i].metadata, (int)sizeof(metadata_update_t), MPI_BYTE, pending[i].dest, BROKER_TAG_METADATA,MPI_COMM_WORLD);
+        if (pending[i].tag == BROKER_TAG_METADATA || pending[i].tag == BROKER_TAG_ISR_UPDATE) {
+            MPI_Send(&pending[i].metadata, (int)sizeof(metadata_update_t), MPI_BYTE, pending[i].dest, pending[i].tag, MPI_COMM_WORLD);
         } else if (pending[i].tag == BROKER_TAG_METADATA_ACK) {
             MPI_Send(&pending[i].ack, (int)sizeof(metadata_ack_t), MPI_BYTE, pending[i].dest, BROKER_TAG_METADATA_ACK, MPI_COMM_WORLD);
         } else if (pending[i].tag == BROKER_TAG_REPLICA_APPEND) {
@@ -828,8 +920,15 @@ static void handle_replica_sync(broker_t *broker, int source, const replica_sync
         if (broker->failure_detector_initialized &&
             !failure_detector_is_down(&broker->failure_detector, source)) {
 
+            bool was_in_sync = log_replica_is_in_sync(partition->log, found);
+
             if (log_set_replica_in_sync(partition->log, found, true) != LOG_OK) {
                 fprintf(stderr, "[broker %d] Error incorporando replica %d al ISR\n", broker->rank, source);
+
+            } else if (!was_in_sync) {
+                if (broker_notify_isr(broker, topic, partition) != 0) {
+                    fprintf(stderr, "[broker %d] Error notificando cambio del ISR\n", broker->rank);
+                }
             }
         }
 
@@ -892,8 +991,15 @@ static void handle_replica_ack(broker_t *broker, int source, const replica_ack_t
                         broker->failure_detector_initialized &&
                         !failure_detector_is_down(&broker->failure_detector, source)) {
 
+                        bool was_in_sync = log_replica_is_in_sync(partition->log, found);
+
                         if (log_set_replica_in_sync(partition->log, found, true) != LOG_OK) {
                             fprintf(stderr, "[broker %d] Error reincorporando replica %d al ISR\n", broker->rank, source);
+
+                        } else if (!was_in_sync) {
+                            if (broker_notify_isr(broker, topic, partition) != 0) {
+                                fprintf(stderr, "[broker %d] Error notificando cambio del ISR\n", broker->rank);
+                            }
                         }
                     }
                     replica_hw_t hw = {0};
@@ -1049,6 +1155,23 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         return true;
     }
 
+    if (status.MPI_TAG == BROKER_TAG_ISR_UPDATE) {
+        metadata_update_t update = {0};
+        MPI_Recv(&update, (int)sizeof(update), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+        if (handle && broker->rank == BROKER_COORDINATOR_RANK) {
+            pthread_mutex_lock(&broker->topic_lock);
+
+            if (broker_apply_isr_update(broker, status.MPI_SOURCE, &update) != 0) {
+                fprintf(stderr, "[broker %d] Error aplicando ISR desde broker %d\n", broker->rank, status.MPI_SOURCE);
+            }
+
+            pthread_mutex_unlock(&broker->topic_lock);
+        }
+
+        return true;
+    }
+
     // 2. Recibir actualizaciones de metadatos.
     if (status.MPI_TAG == BROKER_TAG_METADATA) {
         metadata_update_t update = {0};
@@ -1083,7 +1206,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
             pthread_mutex_unlock(&broker->topic_lock);
 
-            if (rc == 0) {
+            if (rc == 0 && (update.type == MD_CREATE_TOPIC || update.type == MD_LEADER_CHANGE)) {
                 for (int rank = 0; rank < broker->world_size; rank++) {
                     if (rank != broker->rank) {
                         broker_request_replica_sync(broker, rank);

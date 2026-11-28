@@ -250,12 +250,34 @@ int apply_update(cluster_metadata_t *m, const metadata_update_t *u) {
         topic_t *t = find_locked(m, u->topic);
         partition_t *p = t ? topic_get_partition(t, u->partition_id) : NULL;
 
-        if (p && u->isr_count <= t->replication_factor) {
-            for (int i = 0; i < t->replication_factor; i++) {
-                p->isr_ranks[i] = (i < u->isr_count) ? u->isr[i] : -1;
-            }
-            rc = 0;
+        if (!p || u->isr_count <= 0 || u->isr_count > p->num_replicas) {
+            break;
         }
+
+        bool valid = true;
+        bool leader_in_isr = false;
+
+        for (int i = 0; i < u->isr_count; i++) {
+            if (!partition_is_replica(p, u->isr[i])) {
+                valid = false;
+                break;
+            }
+
+            if (u->isr[i] == p->leader_rank) {
+                leader_in_isr = true;
+            }
+        }
+
+        if (!valid || !leader_in_isr) {
+            break;
+        }
+
+        for (int i = 0; i < p->num_replicas; i++) {
+            p->isr_ranks[i] = (i < u->isr_count) ? u->isr[i] : -1;
+        }
+
+        rc = 0;
+
         break;
     }
     }
