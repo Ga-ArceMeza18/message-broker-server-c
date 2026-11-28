@@ -6,7 +6,7 @@ BROKER_SRC = $(filter-out $(CLIENT_SRC),$(wildcard src/*.c))
 # Módulos de almacenamiento que usan los tópicos
 STORAGE_SRC = src/topic.c src/partition_log.c src/message.c
 
-TESTS = build/test_cluster_metadata build/test_message build/test_partition_log build/test_topic build/test_failure_detector build/test_consumer_group build/test_determinism
+TESTS = build/test_cluster_metadata build/test_message build/test_partition_log build/test_topic build/test_failure_detector build/test_consumer_group build/test_determinism build/test_log_race
 
 all: build/brokerd build/mbcli build/mbbench $(TESTS)
 
@@ -58,6 +58,47 @@ test: $(TESTS)
 	./build/test_failure_detector
 	./build/test_consumer_group
 	./build/test_determinism
+	./build/test_log_race
+
+RACE_SRC = tests/test_log_race.c src/partition_log.c src/message.c
+RACE_DEPS = $(RACE_SRC) include/partition_log.h include/message.h
+
+# Prueba de escrituras concurrentes en el log, compilada normal
+build/test_log_race: $(RACE_DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(RACE_SRC) -o $@
+
+# La misma prueba sin el lock de log_append
+build/test_log_race_sp: $(RACE_DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DSIN_PROTECCION $(RACE_SRC) -o $@
+
+# Con ThreadSanitizer, con y sin el lock
+build/test_log_race_tsan: $(RACE_DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -O1 -fsanitize=thread $(RACE_SRC) -o $@
+
+build/test_log_race_sp_tsan: $(RACE_DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -O1 -fsanitize=thread -DSIN_PROTECCION $(RACE_SRC) -o $@
+
+RACE_RUNS ?= 10
+
+# Corre la prueba sin protección una vez mostrando los conteos y luego
+# RACE_RUNS veces para ver en cuántas corridas aparece la carrera
+sinproteccion: build/test_log_race_sp
+	-./build/test_log_race_sp
+	@fails=0; for i in $$(seq $(RACE_RUNS)); do \
+		./build/test_log_race_sp > /dev/null || fails=$$((fails + 1)); \
+	done; \
+	echo "SIN_PROTECCION: la carrera apareció en $$fails de $(RACE_RUNS) corridas"
+
+# ThreadSanitizer con el lock no debe reportar nada, sin el lock reporta la carrera
+sinproteccion-tsan: build/test_log_race_tsan build/test_log_race_sp_tsan
+	@echo "=== Con lock ==="
+	-./build/test_log_race_tsan
+	@echo "=== SIN_PROTECCION ==="
+	-TSAN_OPTIONS="halt_on_error=0" ./build/test_log_race_sp_tsan 2>&1 | grep -m1 -A12 "WARNING: ThreadSanitizer"
 
 run: build/brokerd
 	mpirun -np 3 ./build/brokerd 9000 data
@@ -68,4 +109,4 @@ clean:
 clean-data:
 	rm -rf data
 
-.PHONY: all test run clean clean-data
+.PHONY: all test run clean clean-data sinproteccion sinproteccion-tsan

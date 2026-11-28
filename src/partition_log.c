@@ -760,7 +760,11 @@ log_status_t log_append(partition_log_t* log, message_t* msg, long* offset) {
     }
 
     log_status_t status;
+
+    // Con -DSIN_PROTECCION se quita este lock para evidenciar la race condition
+#ifndef SIN_PROTECCION
     pthread_mutex_lock(&log->lock);
+#endif
 
     if (log->closed) {
         status = LOG_CLOSED;
@@ -782,7 +786,9 @@ log_status_t log_append(partition_log_t* log, message_t* msg, long* offset) {
         }
     }
 
+#ifndef SIN_PROTECCION
     pthread_mutex_unlock(&log->lock);
+#endif
     free(record);
 
     return status;
