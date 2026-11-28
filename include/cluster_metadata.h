@@ -54,4 +54,11 @@ topic_t *find_topic(cluster_metadata_t *m, const char *name);
 // comm: apply an update to the cluster metadata
 int apply_update(cluster_metadata_t *m, const metadata_update_t *u);
 
+// Guarda los metadatos del cluster en disco.
+int cluster_metadata_save(cluster_metadata_t *m, const char *storage_path);
+
+// Recupera los metadatos del cluster desde disco.
+// Retorna 0 si se recuperaron, 1 si no existe el archivo y -1 si ocurre un error.
+int cluster_metadata_load(cluster_metadata_t *m, const char *storage_path);
+
 #endif
