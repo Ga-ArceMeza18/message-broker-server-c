@@ -2,6 +2,7 @@
 
 #include "protocol.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -15,7 +16,6 @@
 
 #define BENCH_MAX_BROKERS   16
 #define BENCH_MAX_PARTS     256
-#define BENCH_COMMIT_EVERY  50
 #define BENCH_MAX_KEYS      4096
 
 //Configuracion del benchmark
@@ -96,6 +96,7 @@ typedef struct {
     double p99_ms;
     double mb_s;
     long consumed;
+    long consumer_errors;
     double consumer_msg_s;
     long redirects;
 
@@ -593,190 +594,374 @@ static void *worker_routine(void *arg) {
     return NULL;
 }
 
-// Confirma el ultimo offset procesado de cada particion pendiente
-static bool commit_offsets(int fd, const bench_cfg_t *cfg, int member_id, const long *last_off, bool *dirty)
+
+// Consulta la siguiente particion asignada al consumidor.
+static int bench_get_assignment(int fd, const bench_cfg_t *cfg, int member_id, int start, int *partition, int *generation, long *committed)
 {
-    for (int p = 0; p < BENCH_MAX_PARTS; p++) {
-        if (!dirty[p])
-            continue;
+    request_t req = {0};
+    response_t resp = {0};
 
-        request_t req;
-        response_t resp;
-        memset(&req, 0, sizeof(req));
-        req.op = PROTO_OP_CONSUME_COMMIT;
-        snprintf(req.topic, sizeof(req.topic), "%s", cfg->topic);
-        snprintf(req.group, sizeof(req.group), "%s", cfg->group);
-        req.member_id = member_id;
-        req.partition_id = p;
-        req.offset = last_off[p];
+    req.op = PROTO_OP_CONSUME_ASSIGNMENT;
+    req.member_id = member_id;
+    req.partition_id = start;
+    req.acks = PROTO_ACKS_LEADER;
 
-        if (roundtrip(fd, &req, &resp) != 0)
-            return false;
+    snprintf(req.topic, sizeof(req.topic), "%s", cfg->topic);
+    snprintf(req.group, sizeof(req.group), "%s", cfg->group);
 
-        dirty[p] = false;
+    if (roundtrip(fd, &req, &resp) != 0) {
+        return -1;
     }
 
-    return true;
+    if (resp.status != PROTO_STATUS_OK) {
+        fprintf(stderr, "Error consultando asignaciones: %s\n", resp.text_info);
+        return -1;
+    }
+
+    if (resp.offset < 0 || resp.offset > INT_MAX) {
+        return -1;
+    }
+
+    *partition = resp.partition_id;
+    *generation = (int)resp.offset;
+    *committed = -1;
+
+    if (*partition >= 0) {
+        int p;
+        int gen;
+
+        if (sscanf(resp.text_info, "Assigned partition %d; generation=%d; committed=%ld", &p, &gen, committed) != 3) {
+            return -1;
+        }
+
+        if (p != *partition || gen != *generation ||
+            *committed < -1 || *committed == LONG_MAX) {
+            return -1;
+        }
+    }
+
+    return 0;
 }
 
-// Pide TOPIC_DESCRIBE y devuelve el numero de particiones del topico 
-static int describe_partitions(int fd, const bench_cfg_t *cfg)
+// Actualiza las particiones cuando cambia la generacion del grupo.
+static int bench_refresh_assignments(int fd, const bench_cfg_t *cfg, int member_id, int *generation, bool *assigned, long *next_off)
 {
-    request_t req;
-    response_t resp;
-    memset(&req, 0, sizeof(req));
-    req.op = PROTO_OP_TOPIC_DESCRIBE;
-    snprintf(req.topic, sizeof(req.topic), "%s", cfg->topic);
+    int partition;
+    int current_generation;
+    long committed;
 
-    if (roundtrip(fd, &req, &resp) != 0 || resp.status != PROTO_STATUS_OK)
+    if (bench_get_assignment(fd, cfg, member_id, 0, &partition, &current_generation, &committed) != 0) {
         return -1;
+    }
 
-    const char *p = strstr(resp.text_info, "Partitions: ");
-    if (p == NULL)
-        return -1;
+    if (current_generation == *generation) {
+        return 0;
+    }
 
-    int n = atoi(p + strlen("Partitions: "));
-    return (n > 0) ? n : -1;
+    // Descartar las asignaciones anteriores.
+    for (int p = 0; p < BENCH_MAX_PARTS; p++) {
+        assigned[p] = false;
+        next_off[p] = -1;
+    }
+
+    int start = 0;
+
+    for (;;) {
+        int gen;
+
+        if (bench_get_assignment(fd, cfg, member_id, start, &partition, &gen, &committed) != 0) {
+            return -1;
+        }
+
+        // El grupo cambio mientras recuperabamos las asignaciones.
+        if (gen != current_generation) {
+            return 1;
+        }
+
+        if (partition < 0) {
+            break;
+        }
+
+        if (partition < start || partition >= BENCH_MAX_PARTS) {
+            fprintf(stderr, "Particion fuera del limite del benchmark\n");
+            return -1;
+        }
+
+        assigned[partition] = true;
+        next_off[partition] = committed < 0 ? -1 : committed + 1;
+
+        start = partition + 1;
+    }
+
+    *generation = current_generation;
+
+    return 0;
 }
 
-// Rutina de cada hilo consumidor
-// Los grupos viven en un solo broker (consumer_groups es local) y el miembro queda atado a su
-// conexion, asi que todos los consumidores usan el broker 0. El JOIN no devuelve las particiones
-// asignadas: se hace FETCH por particion y las que no estan asignadas responden error.
+// Ejecuta FETCH siguiendo las redirecciones hacia el lider.
+static int bench_fetch_message(int fd, const bench_cfg_t *cfg, const request_t *req, response_t *resp)
+{
+    if (roundtrip(fd, req, resp) != 0) {
+        return -1;
+    }
+
+    if (resp->status != PROTO_STATUS_ERR) {
+        return 0;
+    }
+
+    request_t remote_req = *req;
+
+    remote_req.group[0] = '\0';
+    remote_req.member_id = 0;
+    remote_req.broker_id = 0;
+
+    for (int attempt = 0; attempt < BENCH_MAX_BROKERS; attempt++) {
+        int partition;
+        int leader;
+
+        if (sscanf(resp->text_info, "Partition %d is led by broker %d", &partition, &leader) != 2) {
+            return 0;
+        }
+
+        if (partition != req->partition_id ||
+            leader < 0 || leader >= cfg->nbrokers) {
+            return -1;
+        }
+
+        int remote_fd = proto_connect(cfg->broker_host[leader], cfg->broker_port[leader]);
+
+        if (remote_fd < 0) {
+            return -1;
+        }
+
+        set_socket_timeouts(remote_fd, cfg->timeout_ms);
+
+        int rc = roundtrip(remote_fd, &remote_req, resp);
+
+        close(remote_fd);
+
+        if (rc != 0) {
+            return -1;
+        }
+
+        if (resp->status != PROTO_STATUS_ERR) {
+            return 0;
+        }
+    }
+
+    fprintf(stderr, "Demasiadas redirecciones durante FETCH\n");
+
+    return -1;
+}
+
+// Lee y confirma un mensaje de una particion asignada.
+static int bench_consume_partition(int fd, worker_stats_t *st, int partition, int generation, long *next_offset)
+{
+    const bench_cfg_t *cfg = st->cfg;
+
+    request_t req = {0};
+    response_t resp = {0};
+
+    req.op = PROTO_OP_CONSUME_FETCH;
+    req.member_id = st->member_id;
+    req.broker_id = generation;
+    req.partition_id = partition;
+    req.from_beginning = (*next_offset < 0);
+    req.offset = req.from_beginning ? 0 : *next_offset;
+    req.acks = PROTO_ACKS_LEADER;
+
+    snprintf(req.topic, sizeof(req.topic), "%s", cfg->topic);
+    snprintf(req.group, sizeof(req.group), "%s", cfg->group);
+
+    if (bench_fetch_message(fd, cfg, &req, &resp) != 0) {
+        return -1;
+    }
+
+    if (resp.status == PROTO_STATUS_REBALANCE) {
+        return 2;
+    }
+
+    if (resp.status != PROTO_STATUS_OK) {
+        fprintf(stderr, "Error durante FETCH: %s\n", resp.text_info);
+        return -1;
+    }
+
+    if (resp.data_len == 0) {
+        return 0;
+    }
+
+    if (resp.partition_id != partition ||
+        resp.offset < 0 || resp.offset == LONG_MAX) {
+        return -1;
+    }
+
+    // Guardar los datos antes de reutilizar la respuesta.
+    long fetched_offset = resp.offset;
+    long fetched_bytes = (long)resp.data_len;
+
+    // Confirmar el mensaje con el coordinador.
+    req.op = PROTO_OP_CONSUME_COMMIT;
+    req.offset = fetched_offset;
+    req.from_beginning = false;
+
+    if (roundtrip(fd, &req, &resp) != 0) {
+        return -1;
+    }
+
+    if (resp.status == PROTO_STATUS_REBALANCE) {
+        return 2;
+    }
+
+    if (resp.status != PROTO_STATUS_OK) {
+        fprintf(stderr, "Error durante COMMIT: %s\n", resp.text_info);
+        return -1;
+    }
+
+    // Contabilizar solamente mensajes confirmados.
+    *next_offset = fetched_offset + 1;
+
+    st->consumed_count++;
+    st->consumed_bytes += fetched_bytes;
+    st->last_msg_ms = now_ms();
+
+    return 1;
+}
+
+// Rutina de cada hilo consumidor del benchmark.
 static void *consumer_routine(void *arg)
 {
     worker_stats_t *st = (worker_stats_t *)arg;
     const bench_cfg_t *cfg = st->cfg;
 
+    // El broker 0 coordina los grupos de consumidores.
     int fd = proto_connect(cfg->broker_host[0], cfg->broker_port[0]);
+
     if (fd < 0) {
         st->err_count++;
         gate_arrive();
         st->end_ms = now_ms();
+
         return NULL;
     }
+
     set_socket_timeouts(fd, cfg->timeout_ms);
 
-    request_t req;
-    response_t resp;
+    request_t req = {0};
+    response_t resp = {0};
 
-    // Numero de particiones del topico
-    int nparts = describe_partitions(fd, cfg);
-    if (nparts <= 0) {
-        nparts = cfg->partitions;
-    }
-    if (nparts > BENCH_MAX_PARTS) {
-        nparts = BENCH_MAX_PARTS;
-    }
-    if (nparts <= 0) {
-        st->err_count++;
-        gate_arrive();
-        st->end_ms = now_ms();
-        close(fd);
-        return NULL;
-    }
-
-    // Se une al grupo (antes de la compuerta, para que el rebalanceo ocurra antes de medir)
-    memset(&req, 0, sizeof(req));
     req.op = PROTO_OP_CONSUME_JOIN;
+    req.acks = PROTO_ACKS_LEADER;
+
     snprintf(req.topic, sizeof(req.topic), "%s", cfg->topic);
     snprintf(req.group, sizeof(req.group), "%s", cfg->group);
 
-    if (roundtrip(fd, &req, &resp) != 0 || resp.status != PROTO_STATUS_OK) {
+    // Unirse al grupo antes de iniciar la medicion.
+    if (roundtrip(fd, &req, &resp) != 0 ||
+        resp.status != PROTO_STATUS_OK ||
+        resp.member_id <= 0) {
+
         st->err_count++;
         gate_arrive();
         st->end_ms = now_ms();
+
         close(fd);
+
         return NULL;
     }
+
     st->member_id = resp.member_id;
 
     gate_arrive();
     gate_wait_go();
 
+    bool assigned[BENCH_MAX_PARTS] = {false};
     long next_off[BENCH_MAX_PARTS];
-    long last_off[BENCH_MAX_PARTS];
-    bool dirty[BENCH_MAX_PARTS];
-    double skip_until[BENCH_MAX_PARTS];
+
     for (int p = 0; p < BENCH_MAX_PARTS; p++) {
         next_off[p] = -1;
-        last_off[p] = -1;
-        dirty[p] = false;
-        skip_until[p] = 0.0;
     }
 
+    int generation = -1;
     double idle_start_ms = -1.0;
-    long since_commit = 0;
-    bool failed = false;
 
-    while (!failed) {
+    while (true) {
+        int previous_generation = generation;
+
+        int rc = bench_refresh_assignments(fd, cfg, st->member_id, &generation, assigned, next_off);
+
+        if (rc < 0) {
+            st->err_count++;
+            break;
+        }
+
+        if (rc == 1) {
+            idle_start_ms = -1.0;
+            sleep_ms(10);
+            continue;
+        }
+
+        if (generation != previous_generation) {
+            idle_start_ms = -1.0;
+        }
+
         bool got_any = false;
+        bool rebalance = false;
+        bool failed = false;
 
-        for (int p = 0; p < nparts; p++) {
-            double now = now_ms();
-            if (now < skip_until[p])
+        for (int p = 0; p < BENCH_MAX_PARTS; p++) {
+            if (!assigned[p]) {
                 continue;
+            }
 
-            memset(&req, 0, sizeof(req));
-            req.op = PROTO_OP_CONSUME_FETCH;
-            snprintf(req.topic, sizeof(req.topic), "%s", cfg->topic);
-            snprintf(req.group, sizeof(req.group), "%s", cfg->group);
-            req.member_id = st->member_id;
-            req.partition_id = p;
-            req.from_beginning = (next_off[p] < 0);
-            req.offset = req.from_beginning ? 0 : next_off[p];
+            rc = bench_consume_partition(fd, st, p, generation, &next_off[p]);
 
-            if (roundtrip(fd, &req, &resp) != 0) {
+            if (rc < 0) {
                 st->err_count++;
                 failed = true;
                 break;
             }
 
-            if (resp.status == PROTO_STATUS_OK) {
-                if (resp.data_len > 0) {
-                    st->consumed_count++;
-                    st->consumed_bytes += (long)resp.data_len;
-                    st->last_msg_ms = now_ms();
-                    got_any = true;
+            if (rc == 2) {
+                rebalance = true;
+                break;
+            }
 
-                    next_off[p] = resp.offset + 1;
-                    last_off[p] = resp.offset;
-                    dirty[p] = true;
-
-                    if (++since_commit >= BENCH_COMMIT_EVERY) {
-                        commit_offsets(fd, cfg, st->member_id, last_off, dirty);
-                        since_commit = 0;
-                    }
-                }
-            } else if (strstr(resp.text_info, "not stored") != NULL) {
-                skip_until[p] = now + 1e15;
-            } else {
-                skip_until[p] = now + 200.0;
+            if (rc == 1) {
+                got_any = true;
             }
         }
 
-        if (failed)
+        if (failed) {
             break;
+        }
+
+        if (rebalance) {
+            idle_start_ms = -1.0;
+            continue;
+        }
 
         if (got_any) {
             idle_start_ms = -1.0;
         } else {
+            // Finalizar cuando los productores terminaron y no llegan mensajes.
             if (atomic_load(&g_producers_done)) {
-                double t = now_ms();
+                double now = now_ms();
+
                 if (idle_start_ms < 0.0) {
-                    idle_start_ms = t;
-                } else if (t - idle_start_ms >= (double)cfg->idle_ms) {
+                    idle_start_ms = now;
+                } else if (now - idle_start_ms >= (double)cfg->idle_ms) {
                     break;
                 }
             }
-            sleep_ms(1);
+
+            sleep_ms(10);
         }
     }
 
-    commit_offsets(fd, cfg, st->member_id, last_off, dirty);
-
     st->end_ms = now_ms();
+
     close(fd);
+
     return NULL;
 }
 
@@ -1039,11 +1224,11 @@ fprintf(fp,
         "total_msgs,ok,err,total_ms,throughput_msg_s,avg_latency_ms,"
         "max_latency_ms,p50_ms,p99_ms,"
         "mb_s,consumers,consumed,consumer_msg_s,brokers,partitions,"
-        "replication,hot_key_ratio,repetition,env,redirects,scenario\n");
+        "replication,hot_key_ratio,repetition,env,redirects,scenario,consumer_errors\n");
 }
 fprintf(fp,
         "%s,%d,%d,%d,%d,%ld,%ld,%ld,%.3f,%.2f,%.3f,%.3f,%.3f,%.3f,"
-        "%.3f,%d,%ld,%.2f,%d,%d,%d,%.2f,%d,%s,%ld,%s\n",
+        "%.3f,%d,%ld,%.2f,%d,%d,%d,%.2f,%d,%s,%ld,%s,%ld\n",
         cfg->topic,
         cfg->threads,
         cfg->messages_per_thread,
@@ -1069,7 +1254,8 @@ fprintf(fp,
         rep,
         cfg->env,
         sum->redirects,
-        cfg->scenario);
+        cfg->scenario,
+        sum->consumer_errors);
 
 fclose(fp);
 
@@ -1161,11 +1347,12 @@ for (int i = 0; i < cfg.threads; i++) {
 
 // Consumidores
 long total_consumed = 0;
+long consumer_errors = 0;
 double last_msg_ms = 0.0;
 
 for (int i = 0; i < cfg.consumers; i++) {
     total_consumed += cstats[i].consumed_count;
-    total_err += cstats[i].err_count;
+    consumer_errors += cstats[i].err_count;
     if (cstats[i].last_msg_ms > last_msg_ms) {
         last_msg_ms = cstats[i].last_msg_ms;
     }
@@ -1189,6 +1376,7 @@ bench_summary_t sum = {
     .p99_ms = p99_ms,
     .mb_s = measure_mb_s(total_ok, cfg.payload_size, total_ms),
     .consumed = total_consumed,
+    .consumer_errors = consumer_errors,
     .consumer_msg_s = measure_throughput(total_consumed, consumer_ms),
     .redirects = total_redirects,
 };
@@ -1205,8 +1393,8 @@ if (cfg.acks == PROTO_ACKS_NONE) {
     printf("  (acks=0: mensajes enviados sin confirmacion; la latencia es el tiempo de envio)\n");
 }
 if (cfg.consumers > 0) {
-    printf("  Consumidores: %d | Consumidos: %ld | Throughput consumo: %.2f msg/s\n",
-            cfg.consumers, sum.consumed, sum.consumer_msg_s);
+    printf("  Consumidores: %d | Consumidos: %ld | Errores consumo: %ld | Throughput consumo: %.2f msg/s\n",
+            cfg.consumers, sum.consumed, sum.consumer_errors, sum.consumer_msg_s);
 }
 
 tput_reps[rep - 1] = sum.throughput_msg_s;
@@ -1224,7 +1412,10 @@ if (!csv_ok) {
     break;
 }
 
-if (!(sum.total_err == 0 && sum.total_ok > 0)) {
+if (sum.total_err != 0 ||
+    sum.consumer_errors != 0 ||
+    sum.total_ok == 0) {
+
     exit_code = EXIT_FAILURE;
 }
 
