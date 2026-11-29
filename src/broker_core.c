@@ -2174,6 +2174,22 @@ static void handle_topic_describe(broker_t *broker, const request_t *request, re
         pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Determina si una solicitud debe ser atendida por el coordinador.
+static bool is_group_operation(const request_t *request) {
+    switch (request->op) {
+        case PROTO_OP_CONSUME_JOIN:
+        case PROTO_OP_CONSUME_COMMIT:
+        case PROTO_OP_GROUP_DESCRIBE:
+            return true;
+
+        case PROTO_OP_CONSUME_FETCH:
+            return request->group[0] != '\0';
+
+        default:
+            return false;
+    }
+}
+
 
 // Procesa una solicitud binaria recibida desde un cliente TCP.
 static int process_request(broker_t *broker, int fd) {
@@ -2196,6 +2212,12 @@ static int process_request(broker_t *broker, int fd) {
     }
 
     response.status = PROTO_STATUS_ERR;
+
+    // Las operaciones de grupo deben ejecutarse en el coordinador.
+    if (is_group_operation(&request) && broker->rank != BROKER_COORDINATOR_RANK) {
+        snprintf(response.text_info, sizeof(response.text_info), "Group coordinator is broker %d", BROKER_COORDINATOR_RANK);
+        return proto_send_response(fd, &response);
+    }
 
     // Procesar operaciones.
     switch (request.op) {

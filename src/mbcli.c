@@ -485,6 +485,10 @@ static int run_producer(int *fd, const cli_opts_t *opts) {
     return result;
 }
 
+// Establece una conexion con el coordinador de grupos.
+static int connect_group_coordinator(const cli_opts_t *opts) {
+    return proto_connect(opts->host, opts->base_port);
+}
 
 static int run_consume_session(int fd, const cli_opts_t *opts) {
     if (opts->topic[0] == '\0' || opts->group[0] == '\0' || opts->partition_id < 0) {
@@ -588,10 +592,10 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(opts.cmd, "consume-session") == 0) {
-        int fd = proto_connect(opts.host, opts.port);
+        int fd = connect_group_coordinator(&opts);
 
         if (fd < 0) {
-            perror("proto_connect");
+            perror("connect_group_coordinator");
             return EXIT_FAILURE;
         }
 
@@ -608,7 +612,19 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    int fd = proto_connect(opts.host, opts.port);
+    int fd;
+
+    if (req.op == PROTO_OP_CONSUME_JOIN ||
+        req.op == PROTO_OP_CONSUME_COMMIT ||
+        req.op == PROTO_OP_GROUP_DESCRIBE ||
+        (req.op == PROTO_OP_CONSUME_FETCH && req.group[0] != '\0')) {
+
+        fd = connect_group_coordinator(&opts);
+
+    } else {
+        fd = proto_connect(opts.host, opts.port);
+    }
+    
     if (fd < 0) {
         perror("proto_connect");
 
