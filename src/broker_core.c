@@ -1767,18 +1767,25 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
 
         consumer_group_t *group = find_consumer_group(broker, group_id);
         bool authorized = false;
+        bool generation_changed = false;
 
         if (group) {
             pthread_mutex_lock(&group->lock);
 
-            if (request->partition_id >= 0 && request->partition_id < group->partition_count &&
-                group->assignment[request->partition_id] == request->member_id) {
-                for (int i = 0; i < group->member_count; i++) {
-                    if (group->members[i].member_id == request->member_id &&
-                        group->members[i].client_fd == fd) {
+            for (int i = 0; i < group->member_count; i++) {
+                if (group->members[i].member_id == request->member_id &&
+                    group->members[i].client_fd == fd) {
+
+                    if (request->broker_id > 0 &&
+                        request->broker_id != group->generation) {
+                        generation_changed = true;
+                    } else if (request->partition_id >= 0 &&
+                            request->partition_id < group->partition_count &&
+                            group->assignment[request->partition_id] == request->member_id) {
                         authorized = true;
-                        break;
                     }
+
+                    break;
                 }
             }
 
@@ -1786,6 +1793,13 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
         }
 
         pthread_mutex_unlock(&broker->groups_lock);
+
+        if (generation_changed) {
+            response->status = PROTO_STATUS_REBALANCE;
+            snprintf(response->text_info, sizeof(response->text_info), "Consumer group generation changed");
+
+            goto done;
+        }
 
         if (!authorized) {
             snprintf(response->text_info, sizeof(response->text_info),
@@ -2267,6 +2281,9 @@ static void handle_consume_assignment(broker_t *broker, int fd, const request_t 
         goto done;
     }
 
+    // La consulta de asignaciones tambien indica que el miembro sigue activo.
+    member->last_heartbeat = (long)time(NULL);
+
     // La consulta se realiza desde una particion inicial.
     int start = request->partition_id;
 
@@ -2332,6 +2349,7 @@ static void handle_consume_commit(broker_t *broker, int fd, const request_t *req
     }
 
     bool valid_member = false;
+    bool generation_changed = false;
     long previous_offset = -1;
 
     pthread_mutex_lock(&group->lock);
@@ -2339,7 +2357,14 @@ static void handle_consume_commit(broker_t *broker, int fd, const request_t *req
     for (int i = 0; i < group->member_count; i++) {
         if (group->members[i].member_id == request->member_id &&
             group->members[i].client_fd == fd) {
+
             valid_member = true;
+
+            if (request->broker_id > 0 &&
+                request->broker_id != group->generation) {
+                generation_changed = true;
+            }
+
             break;
         }
     }
@@ -2351,6 +2376,17 @@ static void handle_consume_commit(broker_t *broker, int fd, const request_t *req
     }
 
     pthread_mutex_unlock(&group->lock);
+
+    // Rechazar confirmaciones pertenecientes a una generacion anterior.
+    if (generation_changed) {
+        pthread_mutex_unlock(&broker->groups_lock);
+
+        response->status = PROTO_STATUS_REBALANCE;
+
+        snprintf(response->text_info, sizeof(response->text_info), "Consumer group generation changed");
+
+        return;
+    }
 
     int rc = valid_member ? group_commit(group, request->member_id, request->partition_id, request->offset) : -1;
 

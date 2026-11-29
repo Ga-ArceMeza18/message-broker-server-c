@@ -583,9 +583,14 @@ static int load_consumer_partitions(int fd, const cli_opts_t *opts, int member_i
             *generation = current_generation;
         }
 
+        // El grupo cambio mientras recuperabamos sus asignaciones.
         if (current_generation != *generation) {
-            fprintf(stderr, "La asignacion del grupo ha cambiado\n");
-            goto fail;
+            free(*partitions);
+
+            *partitions = NULL;
+            *count = 0;
+
+            return 1;
         }
 
         if (partition_id < 0) {
@@ -630,6 +635,59 @@ fail:
     *count = 0;
 
     return -1;
+}
+
+// Comprueba la generacion y actualiza las asignaciones si cambiaron.
+static int refresh_consumer_partitions(int fd, const cli_opts_t *opts, int member_id, consumer_partition_t **partitions, int *count, long *generation) {
+    int partition_id;
+    long current_generation;
+    long committed;
+
+    if (get_assigned_partition(fd, opts, member_id, 0, &partition_id, &current_generation, &committed) != 0) {
+        return -1;
+    }
+
+    // Las asignaciones actuales siguen siendo validas.
+    if (current_generation == *generation) {
+        return 0;
+    }
+
+    consumer_partition_t *new_partitions = NULL;
+    int new_count = 0;
+    long new_generation;
+
+    int rc = load_consumer_partitions(fd, opts, member_id, &new_partitions, &new_count, &new_generation);
+
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (*generation >= 0) {
+        printf("\nRebalanceo detectado: generacion %ld -> %ld\n", *generation, new_generation);
+    }
+
+    free(*partitions);
+
+    *partitions = new_partitions;
+    *count = new_count;
+    *generation = new_generation;
+
+    printf("Generacion: %ld\n", *generation);
+    printf("Particiones asignadas: %d\n", *count);
+
+    for (int i = 0; i < *count; i++) {
+        consumer_partition_t *partition = &(*partitions)[i];
+
+        if (partition->from_beginning) {
+            printf("Particion %d: desde el primer offset disponible\n", partition->partition_id);
+        } else {
+            printf("Particion %d: desde offset %ld\n", partition->partition_id, partition->next_offset);
+        }
+    }
+
+    fflush(stdout);
+
+    return 0;
 }
 
 // Solicita un mensaje al coordinador y sigue la redireccion al lider.
@@ -739,12 +797,13 @@ static int consume_partition(int fd, const cli_opts_t *opts, int member_id, int 
 }
 
 // Lee y confirma el siguiente mensaje de una particion.
-static int poll_consumer_partition(int fd, const cli_opts_t *opts, int member_id, consumer_partition_t *partition) {
+static int poll_consumer_partition(int fd, const cli_opts_t *opts, int member_id, consumer_partition_t *partition, long generation) {
     request_t req = {0};
     response_t resp = {0};
 
     req.op = PROTO_OP_CONSUME_FETCH;
     req.member_id = member_id;
+    req.broker_id = (int)generation;
     req.partition_id = partition->partition_id;
     req.offset = partition->next_offset;
     req.from_beginning = partition->from_beginning;
@@ -756,6 +815,10 @@ static int poll_consumer_partition(int fd, const cli_opts_t *opts, int member_id
     if (fetch_assigned_message(fd, opts, &req, &resp) != 0) {
         fprintf(stderr, "Error durante FETCH\n");
         return -1;
+    }
+
+    if (resp.status == PROTO_STATUS_REBALANCE) {
+        return 2;
     }
 
     if (resp.status != PROTO_STATUS_OK) {
@@ -772,6 +835,20 @@ static int poll_consumer_partition(int fd, const cli_opts_t *opts, int member_id
         resp.partition_id != partition->partition_id) {
         fprintf(stderr, "Respuesta FETCH invalida\n");
         return -1;
+    }
+
+    // Comprobar que la asignacion no cambio durante la lectura.
+    int assigned_partition;
+    long current_generation;
+    long committed;
+
+    if (get_assigned_partition(fd, opts, member_id, partition->partition_id, &assigned_partition, &current_generation, &committed) != 0) {
+        return -1;
+    }
+
+    if (current_generation != generation ||
+        assigned_partition != partition->partition_id) {
+        return 2;
     }
 
     long fetched_offset = resp.offset;
@@ -794,6 +871,10 @@ static int poll_consumer_partition(int fd, const cli_opts_t *opts, int member_id
     if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
         fprintf(stderr, "Error durante COMMIT\n");
         return -1;
+    }
+
+    if (resp.status == PROTO_STATUS_REBALANCE) {
+        return 2;
     }
 
     if (resp.status != PROTO_STATUS_OK) {
@@ -921,7 +1002,7 @@ static int run_consumer(int fd, const cli_opts_t *opts) {
 
     consumer_partition_t *partitions = NULL;
     int count = 0;
-    long generation;
+    long generation = -1;
     long total = 0;
     int result = -1;
 
@@ -939,22 +1020,6 @@ static int run_consumer(int fd, const cli_opts_t *opts) {
 
     int member_id = resp.member_id;
 
-    // Obtener asignaciones y offsets confirmados.
-    if (load_consumer_partitions(fd, opts, member_id, &partitions, &count, &generation) != 0) {
-        goto done;
-    }
-
-    printf("Generacion: %ld\n", generation);
-    printf("Particiones asignadas: %d\n", count);
-
-    for (int i = 0; i < count; i++) {
-        if (partitions[i].from_beginning) {
-            printf("Particion %d: desde el primer offset disponible\n", partitions[i].partition_id);
-        } else {
-            printf("Particion %d: desde offset %ld\n", partitions[i].partition_id, partitions[i].next_offset);
-        }
-    }
-
     printf("Consumiendo mensajes. Presione Ctrl+C para finalizar.\n");
 
     const struct timespec wait_time = {
@@ -964,22 +1029,45 @@ static int run_consumer(int fd, const cli_opts_t *opts) {
 
     // Recorrer continuamente las particiones asignadas.
     while (consumer_running) {
+        int rc = refresh_consumer_partitions(fd, opts, member_id, &partitions, &count, &generation);
+
+        if (rc < 0) {
+            goto done;
+        }
+
+        // El grupo cambio durante la consulta de asignaciones.
+        if (rc == 1) {
+            nanosleep(&wait_time, NULL);
+            continue;
+        }
+
         bool received = false;
+        bool rebalance = false;
 
         for (int i = 0; i < count && consumer_running; i++) {
-            int rc = poll_consumer_partition(fd, opts, member_id, &partitions[i]);
+            rc = poll_consumer_partition(fd, opts, member_id, &partitions[i], generation);
 
             if (rc < 0) {
                 goto done;
             }
 
-            if (rc > 0) {
+            if (rc == 2) {
+                rebalance = true;
+                break;
+            }
+
+            if (rc == 1) {
                 received = true;
                 total++;
             }
         }
 
-        // Evitar espera activa cuando no existen mensajes.
+        // Volver a consultar las asignaciones inmediatamente.
+        if (rebalance) {
+            continue;
+        }
+
+        // Esperar cuando no existen mensajes o particiones asignadas.
         if (!received && consumer_running) {
             nanosleep(&wait_time, NULL);
         }

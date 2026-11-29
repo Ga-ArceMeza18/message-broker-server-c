@@ -13,6 +13,7 @@
 
 #define PROTO_STATUS_OK        0
 #define PROTO_STATUS_ERR       1
+#define PROTO_STATUS_REBALANCE 2
 
 #define ERR_BAD_REQUEST        "BAD_REQUEST"
 #define ERR_INVALID_STATE      "INVALID_STATE"
