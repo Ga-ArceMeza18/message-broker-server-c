@@ -829,8 +829,32 @@ static void handle_replica_append(broker_t *broker, int source, const replica_ap
                 }
             }
         } else if (next > append->offset) {
-            // Registro posiblemente repetido: no confirmar sin verificarlo.
-            fprintf(stderr, "[broker %d] Registro repetido; requiere reconciliacion\n", broker->rank);
+            // Verificar si el registro ya almacenado es identico al recibido.
+            unsigned char stored[BROKER_REPLICA_RECORD_MAX];
+            size_t used = 0;
+            int count = 0;
+
+            log_status_t rc = log_read_raw(partition->log, append->offset, stored, sizeof(stored), &used, &count);
+
+            if (rc == LOG_OK && count > 0 && used >= MESSAGE_HEADER_SIZE) {
+                size_t record_size = message_record_size(stored);
+
+                if (record_size == append->record_size &&
+                    record_size <= used &&
+                    memcmp(stored, append->record, record_size) == 0 &&
+                    log_flush(partition->log) == LOG_OK) {
+
+                    // El registro ya existe y coincide; confirmar sin duplicarlo.
+                    ack.status = 0;
+                    ack.end_offset = append->offset + 1;
+
+                } else {
+                    fprintf(stderr, "[broker %d] Registro divergente en offset %ld; requiere reconciliacion\n", broker->rank, append->offset);
+                }
+
+            } else {
+                fprintf(stderr, "[broker %d] No se pudo verificar registro repetido en offset %ld\n", broker->rank, append->offset);
+            }
         }
     }
 
@@ -1393,6 +1417,66 @@ static void handle_create_topic(broker_t *broker, const request_t *request, resp
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Selecciona la particion correspondiente a la solicitud.
+static int select_produce_partition(broker_t *broker, topic_t *topic, const request_t *request) {
+    int key_size = (int)strlen(request->key);
+    int partition_id = topic_partition_for_key(topic, request->key, key_size);
+
+    if (key_size == 0) {
+        int local = 0;
+
+        for (int i = 0; i < topic->num_partitions; i++) {
+            if (partition_is_leader(&topic->partitions[i], broker->rank)) {
+                local++;
+            }
+        }
+
+        int skip = local > 0 ? partition_id % local : 0;
+
+        for (int i = 0; local > 0 && i < topic->num_partitions; i++) {
+            if (partition_is_leader(&topic->partitions[i], broker->rank) && skip-- == 0) {
+                partition_id = i;
+                break;
+            }
+        }
+    }
+
+    return partition_id;
+}
+
+// Consulta el lider sin almacenar ningun mensaje.
+static void handle_produce_route(broker_t *broker, const request_t *request, response_t *response) {
+    response->status = PROTO_STATUS_ERR;
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_INVALID_STATE);
+        return;
+    }
+
+    pthread_mutex_lock(&broker->topic_lock);
+    topic_t *topic = find_topic(broker->cluster_metadata, request->topic);
+
+    if (topic == NULL) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        goto done;
+    }
+
+    int partition_id = select_produce_partition(broker, topic, request);
+    partition_t *partition = topic_get_partition(topic, partition_id);
+
+    if (partition == NULL) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        goto done;
+    }
+
+    response->status = PROTO_STATUS_OK;
+    response->partition_id = partition_id;
+    snprintf(response->text_info, sizeof(response->text_info), "Leader: %d", partition->leader_rank);
+
+    done:
+        pthread_mutex_unlock(&broker->topic_lock);
+}
+
 // Maneja una solicitud de producción de mensajes.
 static void handle_produce(broker_t *broker, const request_t *request, response_t *response) {
     response->status = PROTO_STATUS_ERR;
@@ -1420,28 +1504,7 @@ static void handle_produce(broker_t *broker, const request_t *request, response_
     }
 
     int key_size = (int)strlen(request->key);
-    int partition_id = topic_partition_for_key(topic, request->key, key_size);
-
-    // Sin clave cualquier partición sirve, pero este broker solo puede escribir
-    // en las que lidera. El turno se reparte entre esas para que queden parejas
-    if (key_size == 0) {
-        int local = 0;
-
-        for (int i = 0; i < topic->num_partitions; i++) {
-            if (partition_is_leader(&topic->partitions[i], broker->rank)) {
-                local++;
-            }
-        }
-
-        int skip = local > 0 ? partition_id % local : 0;
-
-        for (int i = 0; local > 0 && i < topic->num_partitions; i++) {
-            if (partition_is_leader(&topic->partitions[i], broker->rank) && skip-- == 0) {
-                partition_id = i;
-                break;
-            }
-        }
-    }
+    int partition_id = select_produce_partition(broker, topic, request);
 
     partition_t *partition = topic_get_partition(topic, partition_id);
 
@@ -2030,12 +2093,14 @@ static int process_request(broker_t *broker, int fd) {
         return -1;
     }
 
+    bool no_ack = request.op == PROTO_OP_PRODUCE && request.acks == PROTO_ACKS_NONE;
+
     // Validar la solicitud.
     if (!validate_request(&request)) {
         response.status = PROTO_STATUS_ERR;
         snprintf(response.text_info, sizeof(response.text_info), "%s", ERR_BAD_REQUEST);
 
-        return proto_send_response(fd, &response);
+        return no_ack ? 0 : proto_send_response(fd, &response);
     }
 
     response.status = PROTO_STATUS_ERR;
@@ -2064,6 +2129,10 @@ static int process_request(broker_t *broker, int fd) {
 
         case PROTO_OP_PRODUCE:
             handle_produce(broker, &request, &response);
+            break;
+
+        case PROTO_OP_PRODUCE_ROUTE:
+            handle_produce_route(broker, &request, &response);
             break;
 
         case PROTO_OP_CONSUME_FETCH:
@@ -2113,7 +2182,7 @@ static int process_request(broker_t *broker, int fd) {
             break;
     }
 
-    return proto_send_response(fd, &response);
+    return no_ack ? 0 : proto_send_response(fd, &response);
 }
 
 // Maneja la desconexión de un cliente TCP, eliminando sus miembros de los grupos de consumidores.

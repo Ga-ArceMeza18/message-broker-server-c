@@ -13,11 +13,13 @@ typedef struct {
 
     char host[128];
     int port;
+    int base_port;
     char cmd[64];
     char topic[PROTO_MAX_TOPIC_LEN];
     char group[PROTO_MAX_GROUP_LEN];
     char key[PROTO_MAX_KEY_LEN];
-    char value[PROTO_MAX_PAYLOAD];
+    char value[PROTO_MAX_PAYLOAD + 1];
+    bool has_value;
     int partitions;
     int replication_factor;
     int broker_id;
@@ -32,12 +34,13 @@ cli_opts_t;
 static void print_usage(const char *prog)
 {
 fprintf(stderr,
-        "Uso: %s [--host <host>] [--port <puerto>] <comando> [opciones]\n"
+        "Uso: %s [--host <host>] [--port <puerto>] [--base-port <puerto>] <comando> [opciones]\n"
         "Comandos:\n"
         "  topic-create    --topic <nombre> --partitions <n> --replication <n>\n"
         "  topic-list\n"
         "  topic-describe  --topic <nombre>\n"
-        "  produce         --topic <nombre> [--key <k>] --value <texto> [--acks 0|1|all]\n"
+        "  produce         --topic <nombre> [--key <k>] [--value <texto>] [--acks 0|1|all]\n"
+        "                  Sin --value, lee un mensaje por linea desde stdin.\n"
         "  consume-join    --topic <nombre> --group <grupo> [--from-beginning]\n"
         "  consume-fetch   --topic <nombre> --group <grupo> [--partition <id>] [--offset <n>]\n"
         "  consume-commit  --topic <nombre> --group <grupo> --partition <id> --offset <n>\n"
@@ -105,6 +108,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *opts)
 memset(opts, 0, sizeof(*opts));
 snprintf(opts->host, sizeof(opts->host), "127.0.0.1");
 opts->port = 9092;
+opts->base_port = 9000;
 opts->acks = PROTO_ACKS_LEADER;
 opts->partition_id = -1;
 opts->offset = -1L;
@@ -118,7 +122,11 @@ if (strcmp(arg, "--host") == 0 && i + 1 < argc) {
 } else if (strcmp(arg, "--port") == 0 && i + 1 < argc) {
     if (!parse_int_arg(argv[++i], &opts->port))
         return false;
-
+} else if (strcmp(arg, "--base-port") == 0 && i + 1 < argc) {
+    if (!parse_int_arg(argv[++i], &opts->base_port) ||
+        opts->base_port <= 0 || opts->base_port > 65535) {
+        return false;
+    }
 } else if (strcmp(arg, "--topic") == 0 && i + 1 < argc) {
     snprintf(opts->topic, sizeof(opts->topic), "%s", argv[++i]);
 } else if (strcmp(arg, "--group") == 0 && i + 1 < argc) {
@@ -126,7 +134,16 @@ if (strcmp(arg, "--host") == 0 && i + 1 < argc) {
 } else if (strcmp(arg, "--key") == 0 && i + 1 < argc) {
     snprintf(opts->key, sizeof(opts->key), "%s", argv[++i]);
 } else if (strcmp(arg, "--value") == 0 && i + 1 < argc) {
-    snprintf(opts->value, sizeof(opts->value), "%s", argv[++i]);
+    const char *value = argv[++i];
+
+    if (strlen(value) == 0 || strlen(value) > PROTO_MAX_PAYLOAD) {
+        fprintf(stderr, "Error: --value debe contener entre 1 y %d bytes\n", PROTO_MAX_PAYLOAD);
+        return false;
+    }
+
+    snprintf(opts->value, sizeof(opts->value), "%s", value);
+    opts->has_value = true;
+
 } else if (strcmp(arg, "--partitions") == 0 && i + 1 < argc) {
     if (!parse_int_arg(argv[++i], &opts->partitions))
         return false;
@@ -281,6 +298,193 @@ static void print_response(const response_t *resp)
     }
 }
 
+// Consulta el broker lider para una solicitud de produccion.
+static int find_produce_leader(int fd, const request_t *req) {
+    request_t route = *req;
+    response_t resp = {0};
+
+    route.op = PROTO_OP_PRODUCE_ROUTE;
+    route.value_len = 0;
+    route.acks = PROTO_ACKS_LEADER;
+
+    if (proto_send_request(fd, &route) != 0 ||
+        proto_recv_response(fd, &resp) != 0) {
+        fprintf(stderr, "Error consultando el lider\n");
+        return -1;
+    }
+
+    if (resp.status != PROTO_STATUS_OK) {
+        print_response(&resp);
+        return -1;
+    }
+
+    int leader = -1;
+
+    if (sscanf(resp.text_info, "Leader: %d", &leader) != 1 || leader < 0) {
+        fprintf(stderr, "Respuesta de lider invalida\n");
+        return -1;
+    }
+
+    return leader;
+}
+
+// Envia un mensaje al broker correspondiente.
+static int produce_message(int *fd, int *current_port, const cli_opts_t *opts, request_t *req, const char *value, size_t len) {
+    if (len == 0 || len > PROTO_MAX_PAYLOAD) {
+        fprintf(stderr, "Tamano de mensaje invalido\n");
+        return -1;
+    }
+
+    req->value_len = len;
+    memcpy(req->value, value, len);
+
+    for (int attempt = 0; attempt < 16; attempt++) {
+        int leader = -1;
+
+        if (req->acks == PROTO_ACKS_NONE) {
+            leader = find_produce_leader(*fd, req);
+
+            if (leader < 0) {
+                return -1;
+            }
+
+            if (leader > 65535 - opts->base_port) {
+                return -1;
+            }
+
+            int target_port = opts->base_port + leader;
+
+            if (target_port != *current_port) {
+                close(*fd);
+                *fd = proto_connect(opts->host, target_port);
+
+                if (*fd < 0) {
+                    perror("proto_connect");
+                    return -1;
+                }
+
+                *current_port = target_port;
+            }
+        }
+
+        if (proto_send_request(*fd, req) != 0) {
+            fprintf(stderr, "Error enviando mensaje al broker\n");
+            return -1;
+        }
+
+        // acks=0 no espera confirmacion del servidor.
+        if (req->acks == PROTO_ACKS_NONE) {
+            printf("Mensaje enviado sin confirmacion (acks=0)\n");
+            return 0;
+        }
+
+        response_t resp = {0};
+
+        if (proto_recv_response(*fd, &resp) != 0) {
+            fprintf(stderr, "Error recibiendo respuesta del broker\n");
+            return -1;
+        }
+
+        if (resp.status == PROTO_STATUS_OK) {
+            print_response(&resp);
+            return 0;
+        }
+
+        int partition_id;
+
+        if (sscanf(resp.text_info, "Partition %d is led by broker %d", &partition_id, &leader) != 2) {
+            print_response(&resp);
+            return -1;
+        }
+
+        if (leader < 0 || leader > 65535 - opts->base_port) {
+            return -1;
+        }
+
+        int target_port = opts->base_port + leader;
+
+        if (target_port == *current_port) {
+            print_response(&resp);
+            return -1;
+        }
+
+        close(*fd);
+        *fd = proto_connect(opts->host, target_port);
+
+        if (*fd < 0) {
+            perror("proto_connect");
+            return -1;
+        }
+
+        *current_port = target_port;
+    }
+
+    fprintf(stderr, "Demasiadas redirecciones\n");
+    return -1;
+}
+
+// Ejecuta la produccion de un mensaje o de varias lineas desde stdin.
+static int run_producer(int *fd, const cli_opts_t *opts) {
+    int current_port = opts->port;
+
+    if (opts->topic[0] == '\0') {
+        fprintf(stderr, "Se requiere --topic\n");
+        return -1;
+    }
+
+    request_t req;
+
+    if (!build_request(opts, &req)) {
+        return -1;
+    }
+
+    // Produccion de un solo mensaje.
+    if (opts->has_value) {
+        return produce_message(fd, &current_port, opts, &req, opts->value, strlen(opts->value));
+    }
+
+    // Produccion de un mensaje por cada linea de stdin.
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t len;
+    int result = 0;
+
+    if (isatty(STDIN_FILENO)) {
+        printf("Ingrese un mensaje por linea. Ctrl+D para finalizar.\n");
+    }
+
+    while ((len = getline(&line, &capacity, stdin)) != -1) {
+        // Eliminar los saltos de linea.
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+
+        if (len == 0) {
+            continue;
+        }
+
+        if (len > PROTO_MAX_PAYLOAD) {
+            fprintf(stderr, "Error: el mensaje excede %d bytes\n", PROTO_MAX_PAYLOAD);
+            result = -1;
+            continue;
+        }
+
+        if (produce_message(fd, &current_port, opts, &req, line, (size_t)len) != 0) {
+            result = -1;
+            break;
+        }
+    }
+
+    if (ferror(stdin)) {
+        fprintf(stderr, "Error leyendo stdin\n");
+        result = -1;
+    }
+
+    free(line);
+
+    return result;
+}
+
 
 static int run_consume_session(int fd, const cli_opts_t *opts) {
     if (opts->topic[0] == '\0' || opts->group[0] == '\0' || opts->partition_id < 0) {
@@ -364,6 +568,23 @@ int main(int argc, char **argv)
         print_usage(argv[0]);
 
         return EXIT_FAILURE;
+    }
+
+    if (strcmp(opts.cmd, "produce") == 0) {
+        int fd = proto_connect(opts.host, opts.port);
+
+        if (fd < 0) {
+            perror("proto_connect");
+            return EXIT_FAILURE;
+        }
+
+        int result = run_producer(&fd, &opts);
+
+        if (fd >= 0) {
+            close(fd);
+        };
+
+        return result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (strcmp(opts.cmd, "consume-session") == 0) {

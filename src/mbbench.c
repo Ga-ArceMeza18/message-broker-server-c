@@ -17,7 +17,6 @@
 #define BENCH_MAX_PARTS     256
 #define BENCH_COMMIT_EVERY  50
 #define BENCH_MAX_KEYS      4096
-#define BENCH_ACKS0_WINDOW  32
 
 //Configuracion del benchmark
 typedef struct {
@@ -435,235 +434,163 @@ static void set_socket_timeouts(int fd, int timeout_ms)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-// acks=0: lee una respuesta pendiente de la ventana 
-static int acks0_drain_one(worker_stats_t *st, int fd)
-{
-    response_t resp;
-    if (proto_recv_response(fd, &resp) < 0)
-        return -1;
-
-    if (resp.status == PROTO_STATUS_OK) {
-        st->ok_count++;
-    } else {
-        st->err_count++;
-    }
-    return 0;
-}
-
-// acks=0: lee todas las respuestas pendientes de una conexion
-static int acks0_drain_all(worker_stats_t *st, int fd, int *pending)
-{
-    while (*pending > 0) {
-        if (acks0_drain_one(st, fd) != 0)
-            return -1;
-        (*pending)--;
-    }
-    return 0;
-}
-
-// Rutina de cada hilo worker
-// Función que ejecuta cada hilo creado en run_scenario()
-static void *worker_routine(void *arg)
-{
+// Rutina de cada hilo productor.
+static void *worker_routine(void *arg) {
     worker_stats_t *st = (worker_stats_t *)arg;
     const bench_cfg_t *cfg = st->cfg;
-    
+
     unsigned int seed = 12345u + (unsigned int)st->thread_id;
     int home = st->thread_id % cfg->nbrokers;
     int fds[BENCH_MAX_BROKERS];
-    int pending[BENCH_MAX_BROKERS];
-    bool dead = false;
+
     for (int j = 0; j < BENCH_MAX_BROKERS; j++) {
         fds[j] = -1;
-        pending[j] = 0;
     }
 
-    // Abre una conexión TCP del hilo hacia el host y puerto del broker
     fds[home] = proto_connect(cfg->broker_host[home], cfg->broker_port[home]);
+
     if (fds[home] < 0) {
         st->err_count += cfg->messages_per_thread;
         gate_arrive();
         st->end_ms = now_ms();
-    return NULL;
-
+        return NULL;
     }
+
     set_socket_timeouts(fds[home], cfg->timeout_ms);
 
-    // Avisa que ya está conectado y espera la señal de arranque
     gate_arrive();
     gate_wait_go();
 
-    // Bucle para enviar y recibir la cantidad de mensajes
     for (int i = 0; i < cfg->messages_per_thread; i++) {
         request_t req;
         response_t resp;
         int slot = 0;
-        // Arma el mensaje PROTO_OP_PRODUCE 
+
         fill_produce_request(&req, cfg, st->thread_id, i, &seed, &slot);
 
-        // Broker al que se enviara
         int target = atomic_load(&g_key_leader[slot]);
+
+        // Consultar el lider para acks=0 cuando no se conoce.
+        if (cfg->acks == PROTO_ACKS_NONE && (target < 0 || target >= cfg->nbrokers)) {
+            request_t route = req;
+
+            route.op = PROTO_OP_PRODUCE_ROUTE;
+            route.acks = PROTO_ACKS_LEADER;
+            route.value_len = 0;
+
+            if (roundtrip(fds[home], &route, &resp) != 0) {
+                st->err_count += cfg->messages_per_thread - i;
+                break;
+            }
+
+            int leader = -1;
+
+            if (resp.status != PROTO_STATUS_OK ||
+                sscanf(resp.text_info, "Leader: %d", &leader) != 1 ||
+                leader < 0 || leader >= cfg->nbrokers) {
+                st->err_count++;
+                continue;
+            }
+
+            target = leader;
+            atomic_store(&g_key_leader[slot], target);
+        }
+
         if (target < 0 || target >= cfg->nbrokers) {
             target = home;
         }
 
-        // acks=0: si ya se conoce el lider de la clave no se espera la respuesta
-        // La latencia de estos mensajes es el tiempo de envio.
-        if (cfg->acks == PROTO_ACKS_NONE && atomic_load(&g_key_leader[slot]) >= 0) {
-            bool fail = false;
-
-            if (fds[target] < 0) {
-                fds[target] = proto_connect(cfg->broker_host[target], cfg->broker_port[target]);
-                if (fds[target] < 0) {
-                    fail = true;
-                } else {
-                    set_socket_timeouts(fds[target], cfg->timeout_ms);
-                }
-            }
-
-            if (!fail && pending[target] >= BENCH_ACKS0_WINDOW) {
-                if (acks0_drain_one(st, fds[target]) != 0) {
-                    fail = true;
-                } else {
-                    pending[target]--;
-                }
-            }
-
-            double t0 = now_ms();
-            if (!fail && proto_send_request(fds[target], &req) < 0) {
-                fail = true;
-            }
-            double sent = now_ms() - t0;
-
-            if (fail) {
-                st->err_count += cfg->messages_per_thread - i;
-                for (int j = 0; j < BENCH_MAX_BROKERS; j++) {
-                    st->err_count += pending[j];
-                }
-                dead = true;
-                break;
-            }
-
-            pending[target]++;
-
-            // Acumula la latencia 
-            st->total_latency_ms += sent;
-
-            // Actualiza la latencia máxima
-            if (sent > st->max_latency_ms) {
-                st->max_latency_ms = sent;
-            }
-
-            // Guarda la muestra en el arreglo del hilo para calcular p50 y p99 después
-            if (st->latencies_ms != NULL && st->recorded_count < cfg->messages_per_thread) {
-                st->latencies_ms[st->recorded_count++] = sent;
-            }
-
-            continue;
-        }
-
+        bool success = false;
         bool io_failed = false;
-        bool answered = false;
         double elapsed = 0.0;
+        double t0 = now_ms();
 
-        for (int attempt = 0; attempt <= cfg->nbrokers && !answered; attempt++) {
+        for (int attempt = 0; attempt <= cfg->nbrokers; attempt++) {
             if (fds[target] < 0) {
                 fds[target] = proto_connect(cfg->broker_host[target], cfg->broker_port[target]);
+
                 if (fds[target] < 0) {
                     io_failed = true;
                     break;
                 }
+
                 set_socket_timeouts(fds[target], cfg->timeout_ms);
             }
 
-            if (pending[target] > 0 && acks0_drain_all(st, fds[target], &pending[target]) != 0) {
+            if (cfg->acks == PROTO_ACKS_NONE) {
+                // Medir solamente el tiempo de envio.
+                t0 = now_ms();
+            }
+
+            if (proto_send_request(fds[target], &req) != 0) {
                 io_failed = true;
                 break;
             }
 
-            // Guarda el tiempo inicial en microsegundos
-            double t0 = now_ms();
+            if (cfg->acks == PROTO_ACKS_NONE) {
+                success = true;
+                elapsed = now_ms() - t0;
+                break;
+            }
 
-            // Envía la petición y espera la respuesta
-            if (proto_send_request(fds[target], &req) < 0 || proto_recv_response(fds[target], &resp) < 0) {
+            if (proto_recv_response(fds[target], &resp) != 0) {
                 io_failed = true;
                 break;
             }
 
-            // Calcula cuánto tardó el ciclo completo de envío + respuesta en milisegundos
-            elapsed = now_ms() - t0;
-            resp.text_info[sizeof(resp.text_info) - 1] = '\0';
+            if (resp.status == PROTO_STATUS_OK) {
+                atomic_store(&g_key_leader[slot], target);
+                success = true;
+                elapsed = now_ms() - t0;
+                break;
+            }
 
-            int pid = 0;
+            int pid;
             int leader = -1;
-            if (resp.status != PROTO_STATUS_OK &&
-                sscanf(resp.text_info, "Partition %d is led by broker %d", &pid, &leader) == 2 &&
+
+            if (sscanf(resp.text_info, "Partition %d is led by broker %d", &pid, &leader) == 2 &&
                 leader >= 0 && leader < cfg->nbrokers && leader != target) {
+
                 atomic_store(&g_key_leader[slot], leader);
                 target = leader;
                 st->redirects++;
                 continue;
             }
 
-            answered = true;
+            break;
         }
 
         if (io_failed) {
             st->err_count += cfg->messages_per_thread - i;
-            for (int j = 0; j < BENCH_MAX_BROKERS; j++) {
-                st->err_count += pending[j];
-            }
-            dead = true;
             break;
         }
 
-        if (!answered) {
+        if (!success) {
             st->err_count++;
             continue;
         }
 
-        // Revisa si el broker respondió OK o error 
-        if (resp.status == PROTO_STATUS_OK) {
-            if (atomic_load(&g_key_leader[slot]) != target) {
-                atomic_store(&g_key_leader[slot], target);
-            }
+        st->ok_count++;
+        st->total_latency_ms += elapsed;
 
-            st->ok_count++;
-
-            // Acumula la latencia 
-            st->total_latency_ms += elapsed;
-
-            // Actualiza la latencia máxima
-            if (elapsed > st->max_latency_ms) {
-                st->max_latency_ms = elapsed;
-            }
-
-            // Guarda la muestra en el arreglo del hilo para calcular p50 y p99 después
-            if (st->latencies_ms != NULL && st->recorded_count < cfg->messages_per_thread) {
-                st->latencies_ms[st->recorded_count++] = elapsed;
-            }
-        } else {
-            st->err_count++;
+        if (elapsed > st->max_latency_ms) {
+            st->max_latency_ms = elapsed;
         }
 
-    }
-
-    for (int j = 0; !dead && j < BENCH_MAX_BROKERS; j++) {
-        if (fds[j] >= 0 && acks0_drain_all(st, fds[j], &pending[j]) != 0) {
-            st->err_count += pending[j];
-            pending[j] = 0;
+        if (st->latencies_ms != NULL && st->recorded_count < cfg->messages_per_thread) {
+            st->latencies_ms[st->recorded_count++] = elapsed;
         }
     }
 
     st->end_ms = now_ms();
 
-    // Cierra el socket TCP 
     for (int j = 0; j < BENCH_MAX_BROKERS; j++) {
-        if (fds[j] >= 0)
+        if (fds[j] >= 0) {
             close(fds[j]);
+        }
     }
-    return NULL;
 
+    return NULL;
 }
 
 // Confirma el ultimo offset procesado de cada particion pendiente
@@ -1275,7 +1202,7 @@ printf("  Latencia prom: %.3f ms | p50: %.3f ms | p99: %.3f ms | max: %.3f ms\n"
         sum.avg_latency_ms, sum.p50_ms, sum.p99_ms, sum.max_latency_ms);
 printf("  Redirecciones al lider: %ld\n", sum.redirects);
 if (cfg.acks == PROTO_ACKS_NONE) {
-    printf("  (acks=0: la latencia es el tiempo de envio; las respuestas se leen con una ventana de %d)\n", BENCH_ACKS0_WINDOW);
+    printf("  (acks=0: mensajes enviados sin confirmacion; la latencia es el tiempo de envio)\n");
 }
 if (cfg.consumers > 0) {
     printf("  Consumidores: %d | Consumidos: %ld | Throughput consumo: %.2f msg/s\n",
