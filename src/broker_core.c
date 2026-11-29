@@ -590,7 +590,7 @@ static void broker_elect_leaders(broker_t *broker, int failed_rank) {
 static void broker_peer_down(int rank, void *ctx) {
     broker_t *broker = ctx;
 
-    if (!broker) {
+    if (!broker || broker_get_state(broker) != BROKER_STATE_ACTIVE) {
         return;
     }
 
@@ -649,7 +649,9 @@ static void broker_request_replica_sync(broker_t *broker, int leader_rank) {
 static void broker_peer_up(int rank, void *ctx) {
     broker_t *broker = ctx;
 
-    if (!broker) return;
+    if (!broker || broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        return;
+    }
 
     fprintf(stderr, "[broker %d] Broker %d recuperado; iniciando reconciliacion\n", broker->rank, rank);
 
@@ -727,13 +729,25 @@ int broker_request_shutdown(broker_t *broker) {
     MPI THREAD
 */
 
+// Operaciones de control permitidas durante una pausa.
+static bool mpi_allowed_while_paused(int tag) {
+    return tag == BROKER_TAG_RESUME ||
+           tag == BROKER_TAG_SHUTDOWN;
+}
+
 // Inicia los envios pendientes sin bloquear el hilo MPI.
 static int mpi_flush_outbox(broker_t *broker, mpi_outgoing_t *pending, MPI_Request *requests, int *payloads) {
     pthread_mutex_lock(&broker->outbox_lock);
 
-    int count = broker->outbox_count;
+    int count = 0;
+    bool paused = broker_get_state(broker) == BROKER_STATE_PAUSED;
 
-    memcpy(pending, broker->outbox, (size_t)count * sizeof pending[0]);
+    for (int i = 0; i < broker->outbox_count; i++) {
+        if (!paused || mpi_allowed_while_paused(broker->outbox[i].tag)) {
+            pending[count++] = broker->outbox[i];
+        }
+    }
+
     broker->outbox_count = 0;
 
     pthread_mutex_unlock(&broker->outbox_lock);
@@ -1136,10 +1150,115 @@ static void handle_replica_hw(broker_t *broker, int source, const replica_hw_t *
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Aplica una actualizacion de metadata recibida del coordinador.
+static void handle_metadata_update(broker_t *broker, int source, const metadata_update_t *update) {
+    int rc = -1;
 
+    pthread_mutex_lock(&broker->topic_lock);
+
+    if (source == BROKER_COORDINATOR_RANK) {
+        rc = apply_update(broker->cluster_metadata, update);
+
+        if (rc >= 0) {
+            if (partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank) != 0) {
+                fprintf(stderr, "[broker %d] Error abriendo logs del topic %s\n",
+                    broker->rank, update->topic);
+
+                rc = -1;
+            } else if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
+                fprintf(stderr, "[broker %d] Error persistiendo metadata version %llu\n",
+                    broker->rank, (unsigned long long)update->version);
+
+                rc = -1;
+            }
+        } else {
+            fprintf(stderr, "[broker %d] Error aplicando metadata version %llu\n",
+                broker->rank, (unsigned long long)update->version);
+        }
+    } else {
+        fprintf(stderr, "[broker %d] Metadata rechazada desde broker %d\n",
+            broker->rank, source);
+    }
+
+    pthread_mutex_unlock(&broker->topic_lock);
+
+    if (rc == 0 && (update->type == MD_CREATE_TOPIC || update->type == MD_LEADER_CHANGE)) {
+        for (int rank = 0; rank < broker->world_size; rank++) {
+            if (rank != broker->rank) {
+                broker_request_replica_sync(broker, rank);
+            }
+        }
+    }
+
+    int ack_status = rc >= 0 ? 0 : -1;
+
+    if (send_metadata_ack(broker, source, update->version, ack_status) != 0) {
+        fprintf(stderr, "[broker %d] No se pudo encolar ACK\n", broker->rank);
+    }
+}
+
+// Metadata recibida mientras el broker permanece pausado.
+typedef struct pending_metadata pending_metadata_t;
+
+struct pending_metadata {
+    int source;
+    metadata_update_t update;
+    pending_metadata_t *next;
+};
 
 // mpi_ut: receive one message from MPI and optionally handle it
 static bool mpi_receive_one(broker_t *broker, bool handle) {
+    static pending_metadata_t *head = NULL;
+    static pending_metadata_t *tail = NULL;
+    static bool was_paused = false;
+
+    bool paused = broker_get_state(broker) == BROKER_STATE_PAUSED;
+
+    if (paused) {
+        was_paused = true;
+    }
+
+    // Liberar metadata pendiente durante el apagado.
+    if (!handle) {
+        while (head) {
+            pending_metadata_t *item = head;
+            head = head->next;
+            free(item);
+        }
+
+        tail = NULL;
+    }
+
+    // Recuperar las actualizaciones pendientes al reanudarse.
+    if (handle && !paused && head) {
+        pending_metadata_t *item = head;
+
+        head = head->next;
+
+        if (!head) {
+            tail = NULL;
+        }
+
+        handle_metadata_update(broker, item->source, &item->update);
+
+        free(item);
+
+        return true;
+    }
+
+    // Solicitar reconciliacion despues de recuperar la metadata.
+    if (handle && !paused && was_paused) {
+        was_paused = false;
+
+        for (int rank = 0; rank < broker->world_size; rank++) {
+            if (rank != broker->rank) {
+                broker_request_replica_sync(broker, rank);
+
+                send_control(broker, rank, BROKER_TAG_REPLICA_SYNC_REQUEST);
+            }
+        }
+    }
+
     int flag = 0;
     MPI_Status status;
 
@@ -1149,13 +1268,14 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         return false;
     }
 
+    bool process = handle && !paused;
 
     if (status.MPI_TAG == BROKER_TAG_REPLICA_SYNC) {
         replica_sync_t sync = {0};
 
         MPI_Recv(&sync, (int)sizeof(sync), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && memchr(sync.topic, '\0', sizeof(sync.topic)) != NULL) {
+        if (process && memchr(sync.topic, '\0', sizeof(sync.topic)) != NULL) {
             handle_replica_sync(broker, status.MPI_SOURCE, &sync);
         }
 
@@ -1167,7 +1287,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&hw, (int)sizeof(hw), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && memchr(hw.topic, '\0', sizeof(hw.topic)) != NULL) {
+        if (process && memchr(hw.topic, '\0', sizeof(hw.topic)) != NULL) {
             handle_replica_hw(broker, status.MPI_SOURCE, &hw);
         }
 
@@ -1179,7 +1299,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&append, (int)sizeof(append), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle) {
+        if (process) {
             if (memchr(append.topic, '\0', sizeof(append.topic)) != NULL) {
                 handle_replica_append(broker, status.MPI_SOURCE, &append);
             }
@@ -1193,7 +1313,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&ack, (int)sizeof(ack), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && memchr(ack.topic, '\0', sizeof(ack.topic)) != NULL) {
+        if (process && memchr(ack.topic, '\0', sizeof(ack.topic)) != NULL) {
             handle_replica_ack(broker, status.MPI_SOURCE, &ack);
         }
 
@@ -1206,7 +1326,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&ack, (int)sizeof(ack), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle) {
+        if (process) {
             if (broker->rank == BROKER_COORDINATOR_RANK) {
                 metadata_tracking_ack(broker, ack.version, ack.status);
             }
@@ -1227,7 +1347,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         metadata_update_t update = {0};
         MPI_Recv(&update, (int)sizeof(update), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && broker->rank == BROKER_COORDINATOR_RANK) {
+        if (process && broker->rank == BROKER_COORDINATOR_RANK) {
             pthread_mutex_lock(&broker->topic_lock);
 
             if (broker_apply_isr_update(broker, status.MPI_SOURCE, &update) != 0) {
@@ -1240,57 +1360,39 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         return true;
     }
 
-    // 2. Recibir actualizaciones de metadatos.
     if (status.MPI_TAG == BROKER_TAG_METADATA) {
         metadata_update_t update = {0};
 
         MPI_Recv(&update, (int)sizeof(update), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle) {
-            int rc = -1;
+        if (!handle) {
+            return true;
+        }
 
-            pthread_mutex_lock(&broker->topic_lock);
+        if (paused) {
+            pending_metadata_t *item = malloc(sizeof(*item));
 
-            // Solo el coordinador puede enviar actualizaciones.
-            if (status.MPI_SOURCE == BROKER_COORDINATOR_RANK) {
+            if (!item) {
+                fprintf(stderr, "[broker %d] Error reservando metadata pendiente\n", broker->rank);
 
-                rc = apply_update(broker->cluster_metadata, &update);
+                broker_request_shutdown(broker);
 
-                if (rc >= 0) {
-                    if (partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank) != 0) {
-                        fprintf(stderr, "[broker %d] Error abriendo logs del topic %s\n", broker->rank, update.topic);
-                        rc = -1;
+                return true;
+            }
 
-                    } else if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
-                        fprintf(stderr, "[broker %d] Error persistiendo metadata version %llu\n", broker->rank, (unsigned long long)update.version);
-                        rc = -1;
-                    }
-                } else {
-                    fprintf(stderr, "[broker %d] Error aplicando metadata version %llu\n", broker->rank, (unsigned long long)update.version);
-                }
+            item->source = status.MPI_SOURCE;
+            item->update = update;
+            item->next = NULL;
+
+            if (tail) {
+                tail->next = item;
             } else {
-                fprintf(stderr, "[broker %d] Metadata rechazada desde broker %d\n", broker->rank, status.MPI_SOURCE);
+                head = item;
             }
 
-            pthread_mutex_unlock(&broker->topic_lock);
-
-            if (rc == 0 && (update.type == MD_CREATE_TOPIC || update.type == MD_LEADER_CHANGE)) {
-                for (int rank = 0; rank < broker->world_size; rank++) {
-                    if (rank != broker->rank) {
-                        broker_request_replica_sync(broker, rank);
-                    }
-                }
-            }
-
-            // 3. Confirmar el resultado al coordinador.
-            // rc == 0: actualización aplicada.
-            // rc == 1: actualización ya aplicada.
-            // rc < 0: error.
-            int ack_status = (rc >= 0) ? 0 : -1;
-
-            if (send_metadata_ack(broker, status.MPI_SOURCE, update.version, ack_status) != 0) {
-                fprintf(stderr, "[broker %d] No se pudo encolar ACK\n", broker->rank);
-            }
+            tail = item;
+        } else {
+            handle_metadata_update(broker, status.MPI_SOURCE, &update);
         }
 
         return true;
@@ -1301,7 +1403,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
     MPI_Recv(&payload, 1, MPI_INT, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-    if (handle) {
+    if (handle && (!paused || mpi_allowed_while_paused(status.MPI_TAG))) {
         mpi_handle_message(broker, status.MPI_SOURCE, status.MPI_TAG);
     }
 
@@ -2722,6 +2824,18 @@ static int process_request(broker_t *broker, int fd) {
     }
 
     bool no_ack = request.op == PROTO_OP_PRODUCE && request.acks == PROTO_ACKS_NONE;
+
+    // Un broker pausado solo admite reanudacion y apagado.
+    if (broker_get_state(broker) == BROKER_STATE_PAUSED) {
+        bool resume = request.op == PROTO_OP_BROKER_RESUME &&
+                    request.broker_id == broker->rank;
+
+        bool shutdown = request.op == PROTO_OP_SHUTDOWN;
+
+        if (!resume && !shutdown) {
+            return -1;
+        }
+    }
 
     // Validar la solicitud.
     if (!validate_request(&request)) {
