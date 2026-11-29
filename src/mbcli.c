@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <time.h>
+#include <limits.h>
 
 // Parametros enviables desde la linea de comandos
 typedef struct {
@@ -30,6 +33,21 @@ typedef struct {
 } 
 cli_opts_t;
 
+// Estado de una particion asignada al consumidor.
+typedef struct {
+    int partition_id;
+    long next_offset;
+    bool from_beginning;
+} consumer_partition_t;
+
+static volatile sig_atomic_t consumer_running = 1;
+
+// Solicita la finalizacion ordenada del consumidor.
+static void stop_consumer(int sig) {
+    (void)sig;
+    consumer_running = 0;
+}
+
 // Muestra el uso basico de las banderas 
 static void print_usage(const char *prog)
 {
@@ -41,6 +59,8 @@ fprintf(stderr,
         "  topic-describe  --topic <nombre>\n"
         "  produce         --topic <nombre> [--key <k>] [--value <texto>] [--acks 0|1|all]\n"
         "                  Sin --value, lee un mensaje por linea desde stdin.\n"
+        "  consume         --topic <nombre> --group <grupo>\n"
+        "                  Consumo continuo con asignaciones y offsets automaticos.\n"
         "  consume-join    --topic <nombre> --group <grupo> [--from-beginning]\n"
         "  consume-fetch   --topic <nombre> --group <grupo> [--partition <id>] [--offset <n>]\n"
         "  consume-commit  --topic <nombre> --group <grupo> --partition <id> --offset <n>\n"
@@ -491,8 +511,9 @@ static int connect_group_coordinator(const cli_opts_t *opts) {
     return proto_connect(opts->host, opts->base_port);
 }
 
-// Obtiene la siguiente particion asignada al consumidor.
-static int get_assigned_partition(int fd, const cli_opts_t *opts, int member_id, int start, int *partition_id, long *generation) {
+
+// Obtiene la siguiente particion asignada y su offset confirmado.
+static int get_assigned_partition(int fd, const cli_opts_t *opts, int member_id, int start, int *partition_id, long *generation, long *committed) {
     request_t req = {0};
     response_t resp = {0};
 
@@ -516,8 +537,99 @@ static int get_assigned_partition(int fd, const cli_opts_t *opts, int member_id,
 
     *partition_id = resp.partition_id;
     *generation = resp.offset;
+    *committed = -1;
+
+    if (resp.partition_id >= 0) {
+        int partition;
+        int gen;
+
+        if (sscanf(resp.text_info, "Assigned partition %d; generation=%d; committed=%ld", &partition, &gen, committed) != 3) {
+            fprintf(stderr, "Respuesta de asignacion invalida\n");
+            return -1;
+        }
+
+        if (partition != *partition_id || gen != *generation || *committed < -1) {
+            return -1;
+        }
+    }
 
     return 0;
+}
+
+// Recupera las particiones asignadas y sus posiciones de consumo.
+static int load_consumer_partitions(int fd, const cli_opts_t *opts, int member_id, consumer_partition_t **partitions, int *count, long *generation) {
+    int capacity = 8;
+    int start = 0;
+
+    *count = 0;
+    *generation = -1;
+
+    *partitions = malloc((size_t)capacity * sizeof(**partitions));
+
+    if (!*partitions) {
+        return -1;
+    }
+
+    for (;;) {
+        int partition_id;
+        long current_generation;
+        long committed;
+
+        if (get_assigned_partition(fd, opts, member_id, start, &partition_id, &current_generation, &committed) != 0) {
+            goto fail;
+        }
+
+        if (*generation < 0) {
+            *generation = current_generation;
+        }
+
+        if (current_generation != *generation) {
+            fprintf(stderr, "La asignacion del grupo ha cambiado\n");
+            goto fail;
+        }
+
+        if (partition_id < 0) {
+            break;
+        }
+
+        if (partition_id < start || partition_id == INT_MAX || committed == LONG_MAX) {
+            goto fail;
+        }
+
+        if (*count == capacity) {
+            if (capacity > INT_MAX / 2) {
+                goto fail;
+            }
+
+            capacity *= 2;
+
+            consumer_partition_t *new_partitions = realloc(*partitions, (size_t)capacity * sizeof(**partitions));
+
+            if (!new_partitions) {
+                goto fail;
+            }
+
+            *partitions = new_partitions;
+        }
+
+        consumer_partition_t *partition = &(*partitions)[*count];
+
+        partition->partition_id = partition_id;
+        partition->from_beginning = committed < 0;
+        partition->next_offset = committed < 0 ? 0 : committed + 1;
+
+        (*count)++;
+        start = partition_id + 1;
+    }
+
+    return 0;
+
+fail:
+    free(*partitions);
+    *partitions = NULL;
+    *count = 0;
+
+    return -1;
 }
 
 // Solicita un mensaje al coordinador y sigue la redireccion al lider.
@@ -626,6 +738,76 @@ static int consume_partition(int fd, const cli_opts_t *opts, int member_id, int 
     return resp.status == PROTO_STATUS_OK ? 0 : -1;
 }
 
+// Lee y confirma el siguiente mensaje de una particion.
+static int poll_consumer_partition(int fd, const cli_opts_t *opts, int member_id, consumer_partition_t *partition) {
+    request_t req = {0};
+    response_t resp = {0};
+
+    req.op = PROTO_OP_CONSUME_FETCH;
+    req.member_id = member_id;
+    req.partition_id = partition->partition_id;
+    req.offset = partition->next_offset;
+    req.from_beginning = partition->from_beginning;
+    req.acks = PROTO_ACKS_LEADER;
+
+    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
+    snprintf(req.group, sizeof(req.group), "%s", opts->group);
+
+    if (fetch_assigned_message(fd, opts, &req, &resp) != 0) {
+        fprintf(stderr, "Error durante FETCH\n");
+        return -1;
+    }
+
+    if (resp.status != PROTO_STATUS_OK) {
+        print_response(&resp);
+        return -1;
+    }
+
+    // No existen mensajes nuevos.
+    if (resp.data_len == 0) {
+        return 0;
+    }
+
+    if (resp.offset < 0 || resp.offset == LONG_MAX ||
+        resp.partition_id != partition->partition_id) {
+        fprintf(stderr, "Respuesta FETCH invalida\n");
+        return -1;
+    }
+
+    long fetched_offset = resp.offset;
+
+    // Mostrar el mensaje recibido.
+    printf("[particion %d, offset %ld] ", partition->partition_id, fetched_offset);
+
+    fwrite(resp.payload, 1, resp.data_len, stdout);
+    putchar('\n');
+
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        return -1;
+    }
+
+    // Confirmar el mensaje con el coordinador.
+    req.op = PROTO_OP_CONSUME_COMMIT;
+    req.offset = fetched_offset;
+    req.from_beginning = false;
+
+    if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
+        fprintf(stderr, "Error durante COMMIT\n");
+        return -1;
+    }
+
+    if (resp.status != PROTO_STATUS_OK) {
+        print_response(&resp);
+        return -1;
+    }
+
+    // Avanzar solamente despues de confirmar el mensaje.
+    partition->next_offset = fetched_offset + 1;
+    partition->from_beginning = false;
+
+    return 1;
+}
+
 // Ejecuta una sesion de consumo utilizando las asignaciones del grupo.
 static int run_consume_session(int fd, const cli_opts_t *opts) {
     if (opts->topic[0] == '\0' || opts->group[0] == '\0') {
@@ -664,11 +846,12 @@ static int run_consume_session(int fd, const cli_opts_t *opts) {
     int start = 0;
     int partition_id;
     long generation;
+    long committed;
     long initial_generation = -1;
     int assigned_count = 0;
 
     for (;;) {
-        if (get_assigned_partition(fd, opts, member_id, start, &partition_id, &generation) != 0) {
+        if (get_assigned_partition(fd, opts, member_id, start, &partition_id, &generation, &committed) != 0) {
             return -1;
         }
 
@@ -700,6 +883,120 @@ static int run_consume_session(int fd, const cli_opts_t *opts) {
     return 0;
 }
 
+// Ejecuta un consumidor continuo hasta recibir una señal de finalizacion.
+static int run_consumer(int fd, const cli_opts_t *opts) {
+    if (opts->topic[0] == '\0' || opts->group[0] == '\0') {
+        fprintf(stderr, "Se requieren --topic y --group\n");
+        return -1;
+    }
+
+    if (opts->partition_id >= 0 || opts->offset >= 0 || opts->from_beginning) {
+        fprintf(stderr, "consume utiliza asignaciones y offsets automaticos\n");
+        return -1;
+    }
+
+    struct sigaction action = {0};
+    struct sigaction previous_action;
+
+    action.sa_handler = stop_consumer;
+    action.sa_flags = SA_RESTART;
+
+    sigemptyset(&action.sa_mask);
+
+    consumer_running = 1;
+
+    if (sigaction(SIGINT, &action, &previous_action) != 0) {
+        perror("sigaction");
+        return -1;
+    }
+
+    request_t req = {0};
+    response_t resp = {0};
+
+    req.op = PROTO_OP_CONSUME_JOIN;
+    req.acks = PROTO_ACKS_LEADER;
+
+    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
+    snprintf(req.group, sizeof(req.group), "%s", opts->group);
+
+    consumer_partition_t *partitions = NULL;
+    int count = 0;
+    long generation;
+    long total = 0;
+    int result = -1;
+
+    // Unirse al grupo.
+    if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
+        fprintf(stderr, "Error durante JOIN\n");
+        goto done;
+    }
+
+    print_response(&resp);
+
+    if (resp.status != PROTO_STATUS_OK || resp.member_id <= 0) {
+        goto done;
+    }
+
+    int member_id = resp.member_id;
+
+    // Obtener asignaciones y offsets confirmados.
+    if (load_consumer_partitions(fd, opts, member_id, &partitions, &count, &generation) != 0) {
+        goto done;
+    }
+
+    printf("Generacion: %ld\n", generation);
+    printf("Particiones asignadas: %d\n", count);
+
+    for (int i = 0; i < count; i++) {
+        if (partitions[i].from_beginning) {
+            printf("Particion %d: desde el primer offset disponible\n", partitions[i].partition_id);
+        } else {
+            printf("Particion %d: desde offset %ld\n", partitions[i].partition_id, partitions[i].next_offset);
+        }
+    }
+
+    printf("Consumiendo mensajes. Presione Ctrl+C para finalizar.\n");
+
+    const struct timespec wait_time = {
+        .tv_sec = 0,
+        .tv_nsec = 200000000L
+    };
+
+    // Recorrer continuamente las particiones asignadas.
+    while (consumer_running) {
+        bool received = false;
+
+        for (int i = 0; i < count && consumer_running; i++) {
+            int rc = poll_consumer_partition(fd, opts, member_id, &partitions[i]);
+
+            if (rc < 0) {
+                goto done;
+            }
+
+            if (rc > 0) {
+                received = true;
+                total++;
+            }
+        }
+
+        // Evitar espera activa cuando no existen mensajes.
+        if (!received && consumer_running) {
+            nanosleep(&wait_time, NULL);
+        }
+    }
+
+    result = 0;
+
+done:
+    free(partitions);
+
+    sigaction(SIGINT, &previous_action, NULL);
+
+    printf("\nConsumidor finalizado. Mensajes confirmados: %ld\n", total);
+
+    return result;
+}
+
 
 int main(int argc, char **argv)
 {
@@ -723,6 +1020,21 @@ int main(int argc, char **argv)
         if (fd >= 0) {
             close(fd);
         };
+
+        return result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    if (strcmp(opts.cmd, "consume") == 0) {
+        int fd = connect_group_coordinator(&opts);
+
+        if (fd < 0) {
+            perror("connect_group_coordinator");
+            return EXIT_FAILURE;
+        }
+
+        int result = run_consumer(fd, &opts);
+
+        close(fd);
 
         return result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }

@@ -2288,9 +2288,11 @@ static void handle_consume_assignment(broker_t *broker, int fd, const request_t 
     response->status = PROTO_STATUS_OK;
 
     if (response->partition_id >= 0) {
+        long committed = group->committed_offsets[response->partition_id];
+
         snprintf(response->text_info, sizeof(response->text_info),
-            "Assigned partition %d; generation=%d",
-            response->partition_id, group->generation);
+            "Assigned partition %d; generation=%d; committed=%ld",
+            response->partition_id, group->generation, committed);
     } else {
         snprintf(response->text_info, sizeof(response->text_info),
             "No more assigned partitions; generation=%d",
