@@ -66,7 +66,7 @@ fprintf(stderr,
         "  consume-commit  --topic <nombre> --group <grupo> --partition <id> --offset <n>\n"
         "  consume-session --topic <nombre> --group <grupo> [--partition <id>] [--offset <n>] [--from-beginning]\n"
         "                  Sin --partition, consume las particiones asignadas automaticamente.\n"
-        "  group-describe  --group <grupo>\n"
+        "  group-describe  --topic <nombre> --group <grupo>\n"
         "  broker-pause    --broker-id <id>\n"
         "  broker-resume   --broker-id <id>\n"
         "  shutdown\n",
@@ -1085,6 +1085,140 @@ done:
     return result;
 }
 
+// Ejecuta una consulta descriptiva sobre un broker.
+static int describe_request(const cli_opts_t *opts, int port, const request_t *request, response_t *response) {
+    int fd = proto_connect(opts->host, port);
+
+    if (fd < 0) {
+        return -1;
+    }
+
+    int rc = proto_send_request(fd, request);
+
+    if (rc == 0) {
+        rc = proto_recv_response(fd, response);
+    }
+
+    close(fd);
+    return rc;
+}
+
+// Obtiene las metricas de una particion siguiendo su lider.
+static int describe_partition(const cli_opts_t *opts, int partition_id, response_t *response) {
+    request_t req = {0};
+
+    req.op = PROTO_OP_PARTITION_DESCRIBE;
+    req.partition_id = partition_id;
+    req.acks = PROTO_ACKS_LEADER;
+
+    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
+
+    int port = opts->port;
+
+    for (int attempt = 0; attempt < 16; attempt++) {
+        if (describe_request(opts, port, &req, response) != 0) {
+            return -1;
+        }
+
+        if (response->status == PROTO_STATUS_OK) {
+            return response->partition_id == partition_id ? 0 : -1;
+        }
+
+        int partition;
+        int leader;
+
+        if (sscanf(response->text_info,
+            "Partition %d is led by broker %d",
+            &partition, &leader) != 2) {
+            return -1;
+        }
+
+        if (partition != partition_id ||
+            leader < 0 || leader > 65535 - opts->base_port) {
+            return -1;
+        }
+
+        port = opts->base_port + leader;
+    }
+
+    return -1;
+}
+
+// Completa la descripcion con las metricas de cada particion.
+static int print_description_details(const cli_opts_t *opts, const request_t *request, const response_t *response) {
+    const char *field = strstr(response->text_info, "Partitions:");
+    int partitions;
+
+    if (!field || sscanf(field, "Partitions: %d", &partitions) != 1 ||
+        partitions <= 0) {
+        fprintf(stderr, "No se pudo obtener la cantidad de particiones\n");
+        return -1;
+    }
+
+    int result = 0;
+
+    if (request->op == PROTO_OP_TOPIC_DESCRIBE) {
+        printf("\nPartition metrics:\n");
+
+        for (int p = 0; p < partitions; p++) {
+            response_t metrics = {0};
+
+            if (describe_partition(opts, p, &metrics) != 0) {
+                printf("Partition %d: metrics unavailable\n", p);
+                result = -1;
+                continue;
+            }
+
+            printf("%s\n", metrics.text_info);
+        }
+
+        return result;
+    }
+
+    printf("\nGroup offsets:\n");
+
+    for (int p = 0; p < partitions; p++) {
+        request_t req = *request;
+        response_t group_info = {0};
+        response_t metrics = {0};
+
+        req.partition_id = p;
+
+        // Consultar el offset confirmado desde el coordinador.
+        if (describe_request(opts, opts->base_port, &req, &group_info) != 0 ||
+            group_info.status != PROTO_STATUS_OK) {
+            printf("Partition %d: group information unavailable\n", p);
+            result = -1;
+            continue;
+        }
+
+        long committed = group_info.offset;
+
+        printf("%s", group_info.text_info);
+
+        // Consultar el high watermark desde el lider.
+        if (describe_partition(opts, p, &metrics) != 0) {
+            printf(", lag=unavailable\n");
+            result = -1;
+            continue;
+        }
+
+        long hw = metrics.offset;
+
+        if (committed < -1 || hw < 0) {
+            printf(", lag=unavailable\n");
+            result = -1;
+            continue;
+        }
+
+        long lag = committed >= hw ? 0 : hw - committed - 1;
+
+        printf(", high_watermark=%ld, lag=%ld\n", hw, lag);
+    }
+
+    return result;
+}
+
 
 int main(int argc, char **argv)
 {
@@ -1185,5 +1319,19 @@ int main(int argc, char **argv)
     close(fd);
     print_response(&resp);
 
-    return (resp.status == PROTO_STATUS_OK) ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (resp.status != PROTO_STATUS_OK) {
+        return EXIT_FAILURE;
+    }
+
+    // Completar las operaciones descriptivas.
+    if (req.op == PROTO_OP_TOPIC_DESCRIBE ||
+        req.op == PROTO_OP_GROUP_DESCRIBE) {
+
+        if (req.partition_id < 0) {
+            return print_description_details(&opts, &req, &resp) == 0
+                ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+    }
+
+    return EXIT_SUCCESS;
 }

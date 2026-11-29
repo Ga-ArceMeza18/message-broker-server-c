@@ -2443,6 +2443,35 @@ static void handle_group_describe(broker_t *broker, const request_t *request, re
         return;
     }
 
+    // Consultar el estado de una particion especifica del grupo.
+    if (request->partition_id >= 0) {
+        pthread_mutex_lock(&group->lock);
+
+        int p = request->partition_id;
+
+        if (p >= group->partition_count) {
+            snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_BAD_REQUEST);
+        } else {
+            long committed = group->committed_offsets[p];
+            int member = group->assignment[p];
+
+            response->partition_id = p;
+            response->member_id = member;
+            response->offset = committed;
+
+            snprintf(response->text_info, sizeof(response->text_info),
+                "Partition %d: member=%d, committed=%ld",
+                p, member, committed);
+
+            response->status = PROTO_STATUS_OK;
+        }
+
+        pthread_mutex_unlock(&group->lock);
+        pthread_mutex_unlock(&broker->groups_lock);
+
+        return;
+    }
+
     int rc = group_describe(group, response->text_info, sizeof(response->text_info));
 
     pthread_mutex_unlock(&broker->groups_lock);
@@ -2567,6 +2596,103 @@ static void handle_topic_describe(broker_t *broker, const request_t *request, re
         pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Consulta las metricas de una particion desde su lider.
+static void handle_partition_describe(broker_t *broker, const request_t *request, response_t *response) {
+    response->status = PROTO_STATUS_ERR;
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_INVALID_STATE);
+        return;
+    }
+
+    pthread_mutex_lock(&broker->topic_lock);
+
+    topic_t *topic = find_topic(broker->cluster_metadata, request->topic);
+
+    if (!topic) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        goto done;
+    }
+
+    if (request->partition_id < 0 ||
+        request->partition_id >= topic->num_partitions) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_BAD_REQUEST);
+        goto done;
+    }
+
+    partition_t *partition = &topic->partitions[request->partition_id];
+
+    response->partition_id = partition->partition_id;
+
+    // Las metricas deben obtenerse desde el lider.
+    if (partition->leader_rank != broker->rank) {
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Partition %d is led by broker %d",
+            partition->partition_id, partition->leader_rank);
+
+        goto done;
+    }
+
+    if (!partition->log) {
+        snprintf(response->text_info, sizeof(response->text_info), "Partition log unavailable");
+        goto done;
+    }
+
+    long start = log_start_offset(partition->log);
+    long end = log_next_offset(partition->log);
+    long hw = log_high_watermark(partition->log);
+
+    int written = snprintf(response->text_info, sizeof(response->text_info),
+        "Partition %d: leader=%d, ISR=",
+        partition->partition_id, partition->leader_rank);
+
+    if (written < 0 || (size_t)written >= sizeof(response->text_info)) {
+        goto too_long;
+    }
+
+    size_t used = (size_t)written;
+    bool first = true;
+
+    // Mostrar las replicas sincronizadas.
+    for (int i = 0; i < partition->num_replicas; i++) {
+        if (partition->isr_ranks[i] < 0) {
+            continue;
+        }
+
+        written = snprintf(response->text_info + used,
+            sizeof(response->text_info) - used,
+            "%s%d", first ? "" : ",", partition->isr_ranks[i]);
+
+        if (written < 0 || (size_t)written >= sizeof(response->text_info) - used) {
+            goto too_long;
+        }
+
+        used += (size_t)written;
+        first = false;
+    }
+
+    written = snprintf(response->text_info + used,
+        sizeof(response->text_info) - used,
+        ", log_start=%ld, log_end=%ld, high_watermark=%ld",
+        start, end, hw);
+
+    if (written < 0 || (size_t)written >= sizeof(response->text_info) - used) {
+        goto too_long;
+    }
+
+    // Permite calcular el lag sin interpretar text_info.
+    response->offset = hw;
+    response->status = PROTO_STATUS_OK;
+
+    goto done;
+
+too_long:
+    snprintf(response->text_info, sizeof(response->text_info), "Partition description exceeds response limit");
+
+done:
+    pthread_mutex_unlock(&broker->topic_lock);
+}
+
 // Determina si una solicitud debe ser atendida por el coordinador.
 static bool is_group_operation(const request_t *request) {
     switch (request->op) {
@@ -2621,6 +2747,10 @@ static int process_request(broker_t *broker, int fd) {
 
         case PROTO_OP_TOPIC_DESCRIBE:
             handle_topic_describe(broker, &request, &response);
+            break;
+            
+        case PROTO_OP_PARTITION_DESCRIBE:
+            handle_partition_describe(broker, &request, &response);
             break;
 
         case PROTO_OP_CONSUME_JOIN:
