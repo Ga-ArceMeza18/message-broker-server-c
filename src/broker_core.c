@@ -727,35 +727,66 @@ int broker_request_shutdown(broker_t *broker) {
     MPI THREAD
 */
 
-// mpi_ut: flush the outbox queue and send messages via MPI
-static void mpi_flush_outbox(broker_t *broker) {
-    mpi_outgoing_t pending[BROKER_OUTBOX_CAPACITY];
-    int count;
-
+// Inicia los envios pendientes sin bloquear el hilo MPI.
+static int mpi_flush_outbox(broker_t *broker, mpi_outgoing_t *pending, MPI_Request *requests, int *payloads) {
     pthread_mutex_lock(&broker->outbox_lock);
-    count = broker->outbox_count;
+
+    int count = broker->outbox_count;
+
     memcpy(pending, broker->outbox, (size_t)count * sizeof pending[0]);
     broker->outbox_count = 0;
+
     pthread_mutex_unlock(&broker->outbox_lock);
 
     for (int i = 0; i < count; i++) {
-        if (pending[i].tag == BROKER_TAG_METADATA || pending[i].tag == BROKER_TAG_ISR_UPDATE) {
-            MPI_Send(&pending[i].metadata, (int)sizeof(metadata_update_t), MPI_BYTE, pending[i].dest, pending[i].tag, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_METADATA_ACK) {
-            MPI_Send(&pending[i].ack, (int)sizeof(metadata_ack_t), MPI_BYTE, pending[i].dest, BROKER_TAG_METADATA_ACK, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_APPEND) {
-            MPI_Send(&pending[i].replica_append, (int)sizeof(replica_append_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_APPEND, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_ACK) {
-            MPI_Send(&pending[i].replica_ack, (int)sizeof(replica_ack_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_ACK, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_HW) {
-            MPI_Send(&pending[i].replica_hw, (int)sizeof(replica_hw_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_HW, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_SYNC) {
-            MPI_Send(&pending[i].replica_sync, (int)sizeof(replica_sync_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_SYNC, MPI_COMM_WORLD);
-        } else {
-            int payload = 0;
-            MPI_Send(&payload, 1, MPI_INT, pending[i].dest, pending[i].tag, MPI_COMM_WORLD);
+        void *buffer;
+        int size;
+        MPI_Datatype datatype = MPI_BYTE;
+
+        switch (pending[i].tag) {
+            case BROKER_TAG_METADATA:
+            case BROKER_TAG_ISR_UPDATE:
+                buffer = &pending[i].metadata;
+                size = (int)sizeof(metadata_update_t);
+                break;
+
+            case BROKER_TAG_METADATA_ACK:
+                buffer = &pending[i].ack;
+                size = (int)sizeof(metadata_ack_t);
+                break;
+
+            case BROKER_TAG_REPLICA_APPEND:
+                buffer = &pending[i].replica_append;
+                size = (int)sizeof(replica_append_t);
+                break;
+
+            case BROKER_TAG_REPLICA_ACK:
+                buffer = &pending[i].replica_ack;
+                size = (int)sizeof(replica_ack_t);
+                break;
+
+            case BROKER_TAG_REPLICA_HW:
+                buffer = &pending[i].replica_hw;
+                size = (int)sizeof(replica_hw_t);
+                break;
+
+            case BROKER_TAG_REPLICA_SYNC:
+                buffer = &pending[i].replica_sync;
+                size = (int)sizeof(replica_sync_t);
+                break;
+
+            default:
+                payloads[i] = 0;
+                buffer = &payloads[i];
+                size = 1;
+                datatype = MPI_INT;
+                break;
         }
+
+        MPI_Isend(buffer, size, datatype, pending[i].dest, pending[i].tag, MPI_COMM_WORLD, &requests[i]);
     }
+
+    return count;
 }
 
 // mpi_ut: handle a received message based on its tag
@@ -1055,7 +1086,7 @@ static void handle_replica_ack(broker_t *broker, int source, const replica_ack_t
                         }
                     }
 
-                    if (ack->end_offset < end) {
+                    if (ack->end_offset < end && !log_replica_is_in_sync(partition->log, found)) {
                         if (resend_replica_record(broker, topic, partition, source, ack->end_offset) != 0) {
                             fprintf(stderr, "[broker %d] No se pudo continuar recuperacion de replica %d\n", broker->rank, source);
                         }
@@ -1278,29 +1309,90 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 }
 
 
-// mpi_ut: main loop of the MPI thread, flushing the outbox and receiving messages
+// Administra los envios y recepciones MPI sin bloquear la comunicacion.
 static void *mpi_loop(void *arg) {
     broker_t *broker = arg;
-    const struct timespec nap = {.tv_sec = 0, .tv_nsec = 1000000L};
+
+    const struct timespec nap = {
+        .tv_sec = 0,
+        .tv_nsec = 1000000L
+    };
+
+    mpi_outgoing_t pending[BROKER_OUTBOX_CAPACITY];
+    MPI_Request requests[BROKER_OUTBOX_CAPACITY];
+    int payloads[BROKER_OUTBOX_CAPACITY];
+
+    int count = 0;
+    MPI_Request shutdown_request = MPI_REQUEST_NULL;
+    bool shutdown_started = false;
 
     for (;;) {
-        mpi_flush_outbox(broker);
+        bool progress = false;
 
-        pthread_mutex_lock(&broker->outbox_lock);
-        bool done = broker->outbox_stop && broker->outbox_count == 0;
-        pthread_mutex_unlock(&broker->outbox_lock);
-        if (done) {
-            break;
+        // Comprobar si finalizaron los envios pendientes.
+        if (count > 0) {
+            int completed = 0;
+
+            MPI_Testall(count, requests, &completed, MPI_STATUSES_IGNORE);
+
+            if (completed) {
+                count = 0;
+                progress = true;
+            }
         }
 
-        if (!mpi_receive_one(broker, true)) {
+        pthread_mutex_lock(&broker->outbox_lock);
+        bool stopping = broker->outbox_stop;
+        pthread_mutex_unlock(&broker->outbox_lock);
+
+        // Recibir mensajes mientras los envios siguen pendientes.
+        for (int i = 0; i < BROKER_OUTBOX_CAPACITY; i++) {
+            if (!mpi_receive_one(broker, !stopping)) {
+                break;
+            }
+
+            progress = true;
+        }
+
+        // Iniciar otro lote solamente cuando termino el anterior.
+        if (count == 0) {
+            count = mpi_flush_outbox(broker, pending, requests, payloads);
+
+            if (count > 0) {
+                progress = true;
+            }
+        }
+
+        pthread_mutex_lock(&broker->outbox_lock);
+        bool done = broker->outbox_stop && broker->outbox_count == 0 && count == 0;
+        pthread_mutex_unlock(&broker->outbox_lock);
+
+        // Mantener las recepciones hasta que todos los brokers
+        // hayan terminado sus envios.
+        if (done && !shutdown_started) {
+            MPI_Ibarrier(MPI_COMM_WORLD, &shutdown_request);
+            shutdown_started = true;
+        }
+
+        if (shutdown_started) {
+            int completed = 0;
+
+            MPI_Test(&shutdown_request, &completed, MPI_STATUS_IGNORE);
+
+            if (completed) {
+                break;
+            }
+        }
+
+        if (!progress) {
             nanosleep(&nap, NULL);
         }
     }
 
-    // comm: receive any remaining messages without handling them
+    // Descartar cualquier mensaje restante.
     while (mpi_receive_one(broker, false)) {
     }
+
     return NULL;
 }
 
