@@ -59,8 +59,9 @@ fprintf(stderr,
         "  topic-describe  --topic <nombre>\n"
         "  produce         --topic <nombre> [--key <k>] [--value <texto>] [--acks 0|1|all]\n"
         "                  Sin --value, lee un mensaje por linea desde stdin.\n"
-        "  consume         --topic <nombre> --group <grupo>\n"
+        "  consume         --topic <nombre> --group <grupo> [--from-beginning]\n"
         "                  Consumo continuo con asignaciones y offsets automaticos.\n"
+        "  --from-beginning: consume desde el primer offset disponible si el grupo no tiene offsets confirmados.\n"
         "  consume-join    --topic <nombre> --group <grupo> [--from-beginning]\n"
         "  consume-fetch   --topic <nombre> --group <grupo> [--partition <id>] [--offset <n>]\n"
         "  consume-commit  --topic <nombre> --group <grupo> --partition <id> --offset <n>\n"
@@ -619,6 +620,7 @@ static int load_consumer_partitions(int fd, const cli_opts_t *opts, int member_i
 
         consumer_partition_t *partition = &(*partitions)[*count];
 
+        // Los offsets confirmados tienen prioridad sobre --from-beginning.
         partition->partition_id = partition_id;
         partition->from_beginning = committed < 0;
         partition->next_offset = committed < 0 ? 0 : committed + 1;
@@ -971,7 +973,7 @@ static int run_consumer(int fd, const cli_opts_t *opts) {
         return -1;
     }
 
-    if (opts->partition_id >= 0 || opts->offset >= 0 || opts->from_beginning) {
+    if (opts->partition_id >= 0 || opts->offset >= 0) {
         fprintf(stderr, "consume utiliza asignaciones y offsets automaticos\n");
         return -1;
     }
