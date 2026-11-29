@@ -44,7 +44,8 @@ fprintf(stderr,
         "  consume-join    --topic <nombre> --group <grupo> [--from-beginning]\n"
         "  consume-fetch   --topic <nombre> --group <grupo> [--partition <id>] [--offset <n>]\n"
         "  consume-commit  --topic <nombre> --group <grupo> --partition <id> --offset <n>\n"
-        "  consume-session --topic <nombre> --group <grupo> --partition <id> [--offset <n>]\n"
+        "  consume-session --topic <nombre> --group <grupo> [--partition <id>] [--offset <n>] [--from-beginning]\n"
+        "                  Sin --partition, consume las particiones asignadas automaticamente.\n"
         "  group-describe  --group <grupo>\n"
         "  broker-pause    --broker-id <id>\n"
         "  broker-resume   --broker-id <id>\n"
@@ -490,44 +491,112 @@ static int connect_group_coordinator(const cli_opts_t *opts) {
     return proto_connect(opts->host, opts->base_port);
 }
 
-static int run_consume_session(int fd, const cli_opts_t *opts) {
-    if (opts->topic[0] == '\0' || opts->group[0] == '\0' || opts->partition_id < 0) {
-        fprintf(stderr, "Se requieren --topic, --group y --partition\n");
-        return -1;
-    }
-
+// Obtiene la siguiente particion asignada al consumidor.
+static int get_assigned_partition(int fd, const cli_opts_t *opts, int member_id, int start, int *partition_id, long *generation) {
     request_t req = {0};
     response_t resp = {0};
 
-    req.op = PROTO_OP_CONSUME_JOIN;
-    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
-    snprintf(req.group, sizeof(req.group), "%s", opts->group);
+    req.op = PROTO_OP_CONSUME_ASSIGNMENT;
+    req.member_id = member_id;
+    req.partition_id = start;
     req.acks = PROTO_ACKS_LEADER;
 
-    if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
-        fprintf(stderr, "Error durante JOIN\n");
-        return -1;
-    }
-
-    print_response(&resp);
-
-    if (resp.status != PROTO_STATUS_OK || resp.member_id <= 0) {
-        return -1;
-    }
-
-    int member_id = resp.member_id;
-
-    memset(&req, 0, sizeof(req));
-    req.op = PROTO_OP_CONSUME_FETCH;
     snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
     snprintf(req.group, sizeof(req.group), "%s", opts->group);
+
+    if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
+        fprintf(stderr, "Error consultando asignaciones\n");
+        return -1;
+    }
+
+    if (resp.status != PROTO_STATUS_OK) {
+        print_response(&resp);
+        return -1;
+    }
+
+    *partition_id = resp.partition_id;
+    *generation = resp.offset;
+
+    return 0;
+}
+
+// Solicita un mensaje al coordinador y sigue la redireccion al lider.
+static int fetch_assigned_message(int fd, const cli_opts_t *opts, const request_t *request, response_t *response) {
+    if (proto_send_request(fd, request) != 0 || proto_recv_response(fd, response) != 0) {
+        return -1;
+    }
+
+    if (response->status == PROTO_STATUS_OK) {
+        return 0;
+    }
+
+    int partition_id;
+    int leader;
+
+    if (sscanf(response->text_info, "Partition %d is led by broker %d", &partition_id, &leader) != 2) {
+        return 0;
+    }
+
+    request_t remote_request = *request;
+
+    // La asignacion ya fue comprobada por el coordinador.
+    remote_request.group[0] = '\0';
+    remote_request.member_id = 0;
+
+    for (int attempt = 0; attempt < 16; attempt++) {
+        if (partition_id != request->partition_id ||
+            leader < 0 || leader > 65535 - opts->base_port) {
+            return -1;
+        }
+
+        int remote_fd = proto_connect(opts->host, opts->base_port + leader);
+
+        if (remote_fd < 0) {
+            perror("proto_connect");
+            return -1;
+        }
+
+        int rc = proto_send_request(remote_fd, &remote_request);
+
+        if (rc == 0) {
+            rc = proto_recv_response(remote_fd, response);
+        }
+
+        close(remote_fd);
+
+        if (rc != 0) {
+            return -1;
+        }
+
+        if (response->status == PROTO_STATUS_OK) {
+            return 0;
+        }
+
+        if (sscanf(response->text_info, "Partition %d is led by broker %d", &partition_id, &leader) != 2) {
+            return 0;
+        }
+    }
+
+    fprintf(stderr, "Demasiadas redirecciones durante FETCH\n");
+    return -1;
+}
+
+// Consume y confirma un mensaje de una particion asignada.
+static int consume_partition(int fd, const cli_opts_t *opts, int member_id, int partition_id) {
+    request_t req = {0};
+    response_t resp = {0};
+
+    req.op = PROTO_OP_CONSUME_FETCH;
     req.member_id = member_id;
-    req.partition_id = opts->partition_id;
+    req.partition_id = partition_id;
     req.offset = opts->offset;
     req.from_beginning = opts->from_beginning;
     req.acks = PROTO_ACKS_LEADER;
 
-    if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
+    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
+    snprintf(req.group, sizeof(req.group), "%s", opts->group);
+
+    if (fetch_assigned_message(fd, opts, &req, &resp) != 0) {
         fprintf(stderr, "Error durante FETCH\n");
         return -1;
     }
@@ -543,16 +612,9 @@ static int run_consume_session(int fd, const cli_opts_t *opts) {
         return 0;
     }
 
-    long fetched_offset = resp.offset;
-
-    memset(&req, 0, sizeof(req));
     req.op = PROTO_OP_CONSUME_COMMIT;
-    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
-    snprintf(req.group, sizeof(req.group), "%s", opts->group);
-    req.member_id = member_id;
-    req.partition_id = opts->partition_id;
-    req.offset = fetched_offset;
-    req.acks = PROTO_ACKS_LEADER;
+    req.offset = resp.offset;
+    req.from_beginning = false;
 
     if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
         fprintf(stderr, "Error durante COMMIT\n");
@@ -562,6 +624,80 @@ static int run_consume_session(int fd, const cli_opts_t *opts) {
     print_response(&resp);
 
     return resp.status == PROTO_STATUS_OK ? 0 : -1;
+}
+
+// Ejecuta una sesion de consumo utilizando las asignaciones del grupo.
+static int run_consume_session(int fd, const cli_opts_t *opts) {
+    if (opts->topic[0] == '\0' || opts->group[0] == '\0') {
+        fprintf(stderr, "Se requieren --topic y --group\n");
+        return -1;
+    }
+
+    request_t req = {0};
+    response_t resp = {0};
+
+    req.op = PROTO_OP_CONSUME_JOIN;
+    req.acks = PROTO_ACKS_LEADER;
+
+    snprintf(req.topic, sizeof(req.topic), "%s", opts->topic);
+    snprintf(req.group, sizeof(req.group), "%s", opts->group);
+
+    if (proto_send_request(fd, &req) != 0 || proto_recv_response(fd, &resp) != 0) {
+        fprintf(stderr, "Error durante JOIN\n");
+        return -1;
+    }
+
+    print_response(&resp);
+
+    if (resp.status != PROTO_STATUS_OK || resp.member_id <= 0) {
+        return -1;
+    }
+
+    int member_id = resp.member_id;
+
+    // Conservar el consumo manual de una particion.
+    if (opts->partition_id >= 0) {
+        return consume_partition(fd, opts, member_id, opts->partition_id);
+    }
+
+    // Consultar y consumir automaticamente las particiones asignadas.
+    int start = 0;
+    int partition_id;
+    long generation;
+    long initial_generation = -1;
+    int assigned_count = 0;
+
+    for (;;) {
+        if (get_assigned_partition(fd, opts, member_id, start, &partition_id, &generation) != 0) {
+            return -1;
+        }
+
+        if (initial_generation < 0) {
+            initial_generation = generation;
+        }
+
+        if (generation != initial_generation) {
+            fprintf(stderr, "La asignacion del grupo ha cambiado\n");
+            return -1;
+        }
+
+        if (partition_id < 0) {
+            break;
+        }
+
+        printf("Particion asignada: %d (generacion %ld)\n", partition_id, generation);
+
+        if (consume_partition(fd, opts, member_id, partition_id) != 0) {
+            return -1;
+        }
+
+        assigned_count++;
+        start = partition_id + 1;
+    }
+
+    printf("Particiones asignadas procesadas: %d\n", assigned_count);
+
+    return 0;
 }
 
 

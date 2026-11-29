@@ -1806,8 +1806,20 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
         goto done;
     }
 
+    // Las lecturas deben dirigirse al lider de la particion.
+    if (partition->leader_rank != broker->rank) {
+        response->partition_id = request->partition_id;
+
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Partition %d is led by broker %d",
+            request->partition_id, partition->leader_rank);
+
+        goto done;
+    }
+
     if (partition->log == NULL) {
-        snprintf(response->text_info, sizeof(response->text_info), "Partition is not stored on this broker");
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Partition is not stored on this broker");
         goto done;
     }
 
@@ -1968,6 +1980,84 @@ static void handle_consume_join(broker_t *broker, int fd, const request_t *reque
         request->group, member_id, generation);
 
     pthread_mutex_unlock(&broker->groups_lock);
+}
+
+// Consulta las particiones asignadas a un miembro del grupo.
+static void handle_consume_assignment(broker_t *broker, int fd, const request_t *request, response_t *response) {
+    response->status = PROTO_STATUS_ERR;
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_INVALID_STATE);
+        return;
+    }
+
+    char group_id[PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + 32];
+
+    if (make_group_id(request, group_id, sizeof(group_id)) != 0 || request->member_id <= 0) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_BAD_REQUEST);
+        return;
+    }
+
+    pthread_mutex_lock(&broker->groups_lock);
+
+    consumer_group_t *group = find_consumer_group(broker, group_id);
+
+    if (!group) {
+        pthread_mutex_unlock(&broker->groups_lock);
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        return;
+    }
+
+    pthread_mutex_lock(&group->lock);
+
+    group_member_t *member = NULL;
+
+    for (int i = 0; i < group->member_count; i++) {
+        if (group->members[i].member_id == request->member_id &&
+            group->members[i].client_fd == fd) {
+            member = &group->members[i];
+            break;
+        }
+    }
+
+    if (!member) {
+        snprintf(response->text_info, sizeof(response->text_info), "Invalid group member");
+        goto done;
+    }
+
+    // La consulta se realiza desde una particion inicial.
+    int start = request->partition_id;
+
+    if (start < 0) {
+        start = 0;
+    }
+
+    response->partition_id = -1;
+    response->member_id = member->member_id;
+    response->offset = group->generation;
+
+    for (int p = start; p < group->partition_count; p++) {
+        if (group->assignment[p] == member->member_id) {
+            response->partition_id = p;
+            break;
+        }
+    }
+
+    response->status = PROTO_STATUS_OK;
+
+    if (response->partition_id >= 0) {
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Assigned partition %d; generation=%d",
+            response->partition_id, group->generation);
+    } else {
+        snprintf(response->text_info, sizeof(response->text_info),
+            "No more assigned partitions; generation=%d",
+            group->generation);
+    }
+
+    done:
+        pthread_mutex_unlock(&group->lock);
+        pthread_mutex_unlock(&broker->groups_lock);
 }
 
 // Maneja una solicitud de commit de offset de un consumidor.
@@ -2179,6 +2269,7 @@ static bool is_group_operation(const request_t *request) {
     switch (request->op) {
         case PROTO_OP_CONSUME_JOIN:
         case PROTO_OP_CONSUME_COMMIT:
+        case PROTO_OP_CONSUME_ASSIGNMENT:
         case PROTO_OP_GROUP_DESCRIBE:
             return true;
 
@@ -2231,6 +2322,10 @@ static int process_request(broker_t *broker, int fd) {
 
         case PROTO_OP_CONSUME_JOIN:
             handle_consume_join(broker, fd, &request, &response);
+            break;
+
+        case PROTO_OP_CONSUME_ASSIGNMENT:
+            handle_consume_assignment(broker, fd, &request, &response);
             break;
 
         case PROTO_OP_CONSUME_COMMIT:

@@ -107,7 +107,7 @@ bool validate_request(const request_t *req)
     return false;
 
  if (req->op <= PROTO_OP_UNKNOWN ||
-        req->op > PROTO_OP_PRODUCE_ROUTE)
+    req->op > PROTO_OP_CONSUME_ASSIGNMENT)
     return false;
 
  if (!strings_validas(req))
