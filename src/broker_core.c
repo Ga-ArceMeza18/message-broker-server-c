@@ -1898,6 +1898,248 @@ static int make_group_id(const request_t *request, char *buffer, size_t capacity
     return written < 0 || (size_t)written >= capacity ? -1 : 0;
 }
 
+// Guarda los offsets confirmados de todos los grupos.
+// Debe ejecutarse con groups_lock adquirido.
+static int save_consumer_offsets(broker_t *broker) {
+    char path[4096];
+    char temp_path[4096];
+
+    int n = snprintf(path, sizeof(path), "%s/consumer_offsets.dat", broker->storage_path);
+
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return -1;
+    }
+
+    n = snprintf(temp_path, sizeof(temp_path), "%s/consumer_offsets.XXXXXX", broker->storage_path);
+
+    if (n < 0 || (size_t)n >= sizeof(temp_path)) {
+        return -1;
+    }
+
+    int fd = mkstemp(temp_path);
+
+    if (fd < 0) {
+        return -1;
+    }
+
+    FILE *file = fdopen(fd, "wb");
+
+    if (!file) {
+        close(fd);
+        unlink(temp_path);
+        return -1;
+    }
+
+    int rc = 0;
+    int count = broker->num_consumer_groups;
+
+    // Guardar la cantidad de grupos.
+    if (fwrite(&count, sizeof(count), 1, file) != 1) {
+        rc = -1;
+    }
+
+    for (int i = 0; i < count && rc == 0; i++) {
+        consumer_group_t *group = broker->consumer_groups[i];
+
+        pthread_mutex_lock(&group->lock);
+
+        int id_length = (int)strlen(group->group_id);
+        int partitions = group->partition_count;
+
+        // Guardar identificador, cantidad de particiones y offsets.
+        if (fwrite(&id_length, sizeof(id_length), 1, file) != 1 ||
+            fwrite(group->group_id, 1, (size_t)id_length, file) != (size_t)id_length ||
+            fwrite(&partitions, sizeof(partitions), 1, file) != 1 ||
+            fwrite(group->committed_offsets, sizeof(long), (size_t)partitions, file) != (size_t)partitions) {
+            rc = -1;
+        }
+
+        pthread_mutex_unlock(&group->lock);
+    }
+
+    if (rc == 0 && fflush(file) != 0) {
+        rc = -1;
+    }
+
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+    }
+
+    if (fclose(file) != 0) {
+        rc = -1;
+    }
+
+    // Reemplazar el archivo anterior solamente si el guardado fue exitoso.
+    if (rc == 0 && rename(temp_path, path) != 0) {
+        rc = -1;
+    }
+
+    if (rc != 0) {
+        unlink(temp_path);
+    }
+
+    return rc;
+}
+
+// Recupera los grupos y sus offsets antes de iniciar los hilos.
+static int load_consumer_offsets(broker_t *broker) {
+    char path[4096];
+
+    int n = snprintf(path, sizeof(path), "%s/consumer_offsets.dat", broker->storage_path);
+
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return -1;
+    }
+
+    FILE *file = fopen(path, "rb");
+
+    if (!file) {
+        return errno == ENOENT ? 0 : -1;
+    }
+
+    int count;
+
+    if (fread(&count, sizeof(count), 1, file) != 1 || count < 0) {
+        fclose(file);
+        return -1;
+    }
+
+    int rc = -1;
+    int original_count = broker->num_consumer_groups;
+
+    for (int i = 0; i < count; i++) {
+        char group_id[PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + 32];
+        int id_length;
+        int partitions;
+
+        if (fread(&id_length, sizeof(id_length), 1, file) != 1 ||
+            id_length <= 0 || (size_t)id_length >= sizeof(group_id)) {
+            goto done;
+        }
+
+        if (fread(group_id, 1, (size_t)id_length, file) != (size_t)id_length) {
+            goto done;
+        }
+
+        group_id[id_length] = '\0';
+
+        if (strlen(group_id) != (size_t)id_length) {
+            goto done;
+        }
+
+        if (fread(&partitions, sizeof(partitions), 1, file) != 1 || partitions <= 0) {
+            goto done;
+        }
+
+        // Recuperar el nombre del topico desde el identificador.
+        char *separator;
+        long topic_length = strtol(group_id, &separator, 10);
+
+        if (separator == group_id || *separator != ':' ||
+            topic_length <= 0 || topic_length >= PROTO_MAX_TOPIC_LEN) {
+            goto done;
+        }
+
+        char *topic_start = separator + 1;
+        size_t remaining = strlen(topic_start);
+
+        if ((size_t)topic_length + 1 >= remaining ||
+            topic_start[topic_length] != ':') {
+            goto done;
+        }
+
+        char topic_name[PROTO_MAX_TOPIC_LEN];
+
+        memcpy(topic_name, topic_start, (size_t)topic_length);
+        topic_name[topic_length] = '\0';
+
+        topic_t *topic = find_topic(broker->cluster_metadata, topic_name);
+
+        if (!topic || topic->num_partitions != partitions ||
+            find_consumer_group(broker, group_id) != NULL) {
+            goto done;
+        }
+
+        // Crear el grupo sin miembros activos.
+        consumer_group_t *group = calloc(1, sizeof(*group));
+
+        if (!group) {
+            goto done;
+        }
+
+        if (group_init(group, group_id, partitions) != 0) {
+            free(group);
+            goto done;
+        }
+
+        if (fread(group->committed_offsets, sizeof(long), (size_t)partitions, file) != (size_t)partitions) {
+            group_destroy(group);
+            free(group);
+            goto done;
+        }
+
+        bool valid = true;
+
+        for (int p = 0; p < partitions; p++) {
+            if (group->committed_offsets[p] < -1) {
+                valid = false;
+                break;
+            }
+        }
+
+        if (!valid) {
+            group_destroy(group);
+            free(group);
+            goto done;
+        }
+
+        // Ampliar el arreglo de grupos si es necesario.
+        if (broker->num_consumer_groups == broker->consumer_groups_capacity) {
+            int capacity = broker->consumer_groups_capacity * 2;
+
+            consumer_group_t **groups = realloc(broker->consumer_groups, (size_t)capacity * sizeof(*groups));
+
+            if (!groups) {
+                group_destroy(group);
+                free(group);
+                goto done;
+            }
+
+            broker->consumer_groups = groups;
+            broker->consumer_groups_capacity = capacity;
+        }
+
+        broker->consumer_groups[broker->num_consumer_groups++] = group;
+    }
+
+    if (fgetc(file) != EOF || ferror(file)) {
+        goto done;
+    }
+
+    rc = 0;
+
+done:
+    fclose(file);
+
+    if (rc != 0) {
+        // Descartar cualquier recuperacion incompleta.
+        while (broker->num_consumer_groups > original_count) {
+            int index = --broker->num_consumer_groups;
+
+            group_destroy(broker->consumer_groups[index]);
+            free(broker->consumer_groups[index]);
+
+            broker->consumer_groups[index] = NULL;
+        }
+
+        return -1;
+    }
+
+    printf("[broker %d] Grupos de consumidores recuperados: %d\n", broker->rank, count);
+
+    return 0;
+}
+
 // Maneja una solicitud de commit de offset de un consumidor.
 static void handle_consume_join(broker_t *broker, int fd, const request_t *request, response_t *response) {
     response->status = PROTO_STATUS_ERR;
@@ -2088,6 +2330,7 @@ static void handle_consume_commit(broker_t *broker, int fd, const request_t *req
     }
 
     bool valid_member = false;
+    long previous_offset = -1;
 
     pthread_mutex_lock(&group->lock);
 
@@ -2099,9 +2342,31 @@ static void handle_consume_commit(broker_t *broker, int fd, const request_t *req
         }
     }
 
+    // Conservar el offset anterior por si falla la persistencia.
+    if (request->partition_id >= 0 &&
+        request->partition_id < group->partition_count) {
+        previous_offset = group->committed_offsets[request->partition_id];
+    }
+
     pthread_mutex_unlock(&group->lock);
 
     int rc = valid_member ? group_commit(group, request->member_id, request->partition_id, request->offset) : -1;
+
+    // Persistir el offset antes de confirmar el COMMIT.
+    if (rc == 0 && save_consumer_offsets(broker) != 0) {
+        pthread_mutex_lock(&group->lock);
+
+        group->committed_offsets[request->partition_id] = previous_offset;
+
+        pthread_mutex_unlock(&group->lock);
+        pthread_mutex_unlock(&broker->groups_lock);
+
+        snprintf(response->text_info, sizeof(response->text_info), "Error persisting committed offset");
+
+        fprintf(stderr, "[broker %d] Error guardando offsets del grupo %s\n", broker->rank, group_id);
+
+        return;
+    }
 
     pthread_mutex_unlock(&broker->groups_lock);
 
@@ -2656,6 +2921,14 @@ int broker_run(broker_t *broker) {
             broker->rank,
             (unsigned long long)broker->cluster_metadata->version,
             broker->cluster_metadata->num_topics);
+    }
+
+    // Recuperar los offsets persistidos en el coordinador.
+    if (broker->rank == BROKER_COORDINATOR_RANK) {
+        if (load_consumer_offsets(broker) != 0) {
+            fprintf(stderr, "[broker %d] Error recuperando offsets de consumidores\n", broker->rank);
+            goto fail;
+        }
     }
 
     broker->request_queue = malloc(sizeof *broker->request_queue);
