@@ -590,7 +590,7 @@ static void broker_elect_leaders(broker_t *broker, int failed_rank) {
 static void broker_peer_down(int rank, void *ctx) {
     broker_t *broker = ctx;
 
-    if (!broker) {
+    if (!broker || broker_get_state(broker) != BROKER_STATE_ACTIVE) {
         return;
     }
 
@@ -649,7 +649,9 @@ static void broker_request_replica_sync(broker_t *broker, int leader_rank) {
 static void broker_peer_up(int rank, void *ctx) {
     broker_t *broker = ctx;
 
-    if (!broker) return;
+    if (!broker || broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        return;
+    }
 
     fprintf(stderr, "[broker %d] Broker %d recuperado; iniciando reconciliacion\n", broker->rank, rank);
 
@@ -727,35 +729,78 @@ int broker_request_shutdown(broker_t *broker) {
     MPI THREAD
 */
 
-// mpi_ut: flush the outbox queue and send messages via MPI
-static void mpi_flush_outbox(broker_t *broker) {
-    mpi_outgoing_t pending[BROKER_OUTBOX_CAPACITY];
-    int count;
+// Operaciones de control permitidas durante una pausa.
+static bool mpi_allowed_while_paused(int tag) {
+    return tag == BROKER_TAG_RESUME ||
+           tag == BROKER_TAG_SHUTDOWN;
+}
 
+// Inicia los envios pendientes sin bloquear el hilo MPI.
+static int mpi_flush_outbox(broker_t *broker, mpi_outgoing_t *pending, MPI_Request *requests, int *payloads) {
     pthread_mutex_lock(&broker->outbox_lock);
-    count = broker->outbox_count;
-    memcpy(pending, broker->outbox, (size_t)count * sizeof pending[0]);
+
+    int count = 0;
+    bool paused = broker_get_state(broker) == BROKER_STATE_PAUSED;
+
+    for (int i = 0; i < broker->outbox_count; i++) {
+        if (!paused || mpi_allowed_while_paused(broker->outbox[i].tag)) {
+            pending[count++] = broker->outbox[i];
+        }
+    }
+
     broker->outbox_count = 0;
+
     pthread_mutex_unlock(&broker->outbox_lock);
 
     for (int i = 0; i < count; i++) {
-        if (pending[i].tag == BROKER_TAG_METADATA || pending[i].tag == BROKER_TAG_ISR_UPDATE) {
-            MPI_Send(&pending[i].metadata, (int)sizeof(metadata_update_t), MPI_BYTE, pending[i].dest, pending[i].tag, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_METADATA_ACK) {
-            MPI_Send(&pending[i].ack, (int)sizeof(metadata_ack_t), MPI_BYTE, pending[i].dest, BROKER_TAG_METADATA_ACK, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_APPEND) {
-            MPI_Send(&pending[i].replica_append, (int)sizeof(replica_append_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_APPEND, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_ACK) {
-            MPI_Send(&pending[i].replica_ack, (int)sizeof(replica_ack_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_ACK, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_HW) {
-            MPI_Send(&pending[i].replica_hw, (int)sizeof(replica_hw_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_HW, MPI_COMM_WORLD);
-        } else if (pending[i].tag == BROKER_TAG_REPLICA_SYNC) {
-            MPI_Send(&pending[i].replica_sync, (int)sizeof(replica_sync_t), MPI_BYTE, pending[i].dest, BROKER_TAG_REPLICA_SYNC, MPI_COMM_WORLD);
-        } else {
-            int payload = 0;
-            MPI_Send(&payload, 1, MPI_INT, pending[i].dest, pending[i].tag, MPI_COMM_WORLD);
+        void *buffer;
+        int size;
+        MPI_Datatype datatype = MPI_BYTE;
+
+        switch (pending[i].tag) {
+            case BROKER_TAG_METADATA:
+            case BROKER_TAG_ISR_UPDATE:
+                buffer = &pending[i].metadata;
+                size = (int)sizeof(metadata_update_t);
+                break;
+
+            case BROKER_TAG_METADATA_ACK:
+                buffer = &pending[i].ack;
+                size = (int)sizeof(metadata_ack_t);
+                break;
+
+            case BROKER_TAG_REPLICA_APPEND:
+                buffer = &pending[i].replica_append;
+                size = (int)sizeof(replica_append_t);
+                break;
+
+            case BROKER_TAG_REPLICA_ACK:
+                buffer = &pending[i].replica_ack;
+                size = (int)sizeof(replica_ack_t);
+                break;
+
+            case BROKER_TAG_REPLICA_HW:
+                buffer = &pending[i].replica_hw;
+                size = (int)sizeof(replica_hw_t);
+                break;
+
+            case BROKER_TAG_REPLICA_SYNC:
+                buffer = &pending[i].replica_sync;
+                size = (int)sizeof(replica_sync_t);
+                break;
+
+            default:
+                payloads[i] = 0;
+                buffer = &payloads[i];
+                size = 1;
+                datatype = MPI_INT;
+                break;
         }
+
+        MPI_Isend(buffer, size, datatype, pending[i].dest, pending[i].tag, MPI_COMM_WORLD, &requests[i]);
     }
+
+    return count;
 }
 
 // mpi_ut: handle a received message based on its tag
@@ -829,8 +874,32 @@ static void handle_replica_append(broker_t *broker, int source, const replica_ap
                 }
             }
         } else if (next > append->offset) {
-            // Registro posiblemente repetido: no confirmar sin verificarlo.
-            fprintf(stderr, "[broker %d] Registro repetido; requiere reconciliacion\n", broker->rank);
+            // Verificar si el registro ya almacenado es identico al recibido.
+            unsigned char stored[BROKER_REPLICA_RECORD_MAX];
+            size_t used = 0;
+            int count = 0;
+
+            log_status_t rc = log_read_raw(partition->log, append->offset, stored, sizeof(stored), &used, &count);
+
+            if (rc == LOG_OK && count > 0 && used >= MESSAGE_HEADER_SIZE) {
+                size_t record_size = message_record_size(stored);
+
+                if (record_size == append->record_size &&
+                    record_size <= used &&
+                    memcmp(stored, append->record, record_size) == 0 &&
+                    log_flush(partition->log) == LOG_OK) {
+
+                    // El registro ya existe y coincide; confirmar sin duplicarlo.
+                    ack.status = 0;
+                    ack.end_offset = append->offset + 1;
+
+                } else {
+                    fprintf(stderr, "[broker %d] Registro divergente en offset %ld; requiere reconciliacion\n", broker->rank, append->offset);
+                }
+
+            } else {
+                fprintf(stderr, "[broker %d] No se pudo verificar registro repetido en offset %ld\n", broker->rank, append->offset);
+            }
         }
     }
 
@@ -1031,7 +1100,7 @@ static void handle_replica_ack(broker_t *broker, int source, const replica_ack_t
                         }
                     }
 
-                    if (ack->end_offset < end) {
+                    if (ack->end_offset < end && !log_replica_is_in_sync(partition->log, found)) {
                         if (resend_replica_record(broker, topic, partition, source, ack->end_offset) != 0) {
                             fprintf(stderr, "[broker %d] No se pudo continuar recuperacion de replica %d\n", broker->rank, source);
                         }
@@ -1081,10 +1150,115 @@ static void handle_replica_hw(broker_t *broker, int source, const replica_hw_t *
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Aplica una actualizacion de metadata recibida del coordinador.
+static void handle_metadata_update(broker_t *broker, int source, const metadata_update_t *update) {
+    int rc = -1;
 
+    pthread_mutex_lock(&broker->topic_lock);
+
+    if (source == BROKER_COORDINATOR_RANK) {
+        rc = apply_update(broker->cluster_metadata, update);
+
+        if (rc >= 0) {
+            if (partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank) != 0) {
+                fprintf(stderr, "[broker %d] Error abriendo logs del topic %s\n",
+                    broker->rank, update->topic);
+
+                rc = -1;
+            } else if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
+                fprintf(stderr, "[broker %d] Error persistiendo metadata version %llu\n",
+                    broker->rank, (unsigned long long)update->version);
+
+                rc = -1;
+            }
+        } else {
+            fprintf(stderr, "[broker %d] Error aplicando metadata version %llu\n",
+                broker->rank, (unsigned long long)update->version);
+        }
+    } else {
+        fprintf(stderr, "[broker %d] Metadata rechazada desde broker %d\n",
+            broker->rank, source);
+    }
+
+    pthread_mutex_unlock(&broker->topic_lock);
+
+    if (rc == 0 && (update->type == MD_CREATE_TOPIC || update->type == MD_LEADER_CHANGE)) {
+        for (int rank = 0; rank < broker->world_size; rank++) {
+            if (rank != broker->rank) {
+                broker_request_replica_sync(broker, rank);
+            }
+        }
+    }
+
+    int ack_status = rc >= 0 ? 0 : -1;
+
+    if (send_metadata_ack(broker, source, update->version, ack_status) != 0) {
+        fprintf(stderr, "[broker %d] No se pudo encolar ACK\n", broker->rank);
+    }
+}
+
+// Metadata recibida mientras el broker permanece pausado.
+typedef struct pending_metadata pending_metadata_t;
+
+struct pending_metadata {
+    int source;
+    metadata_update_t update;
+    pending_metadata_t *next;
+};
 
 // mpi_ut: receive one message from MPI and optionally handle it
 static bool mpi_receive_one(broker_t *broker, bool handle) {
+    static pending_metadata_t *head = NULL;
+    static pending_metadata_t *tail = NULL;
+    static bool was_paused = false;
+
+    bool paused = broker_get_state(broker) == BROKER_STATE_PAUSED;
+
+    if (paused) {
+        was_paused = true;
+    }
+
+    // Liberar metadata pendiente durante el apagado.
+    if (!handle) {
+        while (head) {
+            pending_metadata_t *item = head;
+            head = head->next;
+            free(item);
+        }
+
+        tail = NULL;
+    }
+
+    // Recuperar las actualizaciones pendientes al reanudarse.
+    if (handle && !paused && head) {
+        pending_metadata_t *item = head;
+
+        head = head->next;
+
+        if (!head) {
+            tail = NULL;
+        }
+
+        handle_metadata_update(broker, item->source, &item->update);
+
+        free(item);
+
+        return true;
+    }
+
+    // Solicitar reconciliacion despues de recuperar la metadata.
+    if (handle && !paused && was_paused) {
+        was_paused = false;
+
+        for (int rank = 0; rank < broker->world_size; rank++) {
+            if (rank != broker->rank) {
+                broker_request_replica_sync(broker, rank);
+
+                send_control(broker, rank, BROKER_TAG_REPLICA_SYNC_REQUEST);
+            }
+        }
+    }
+
     int flag = 0;
     MPI_Status status;
 
@@ -1094,13 +1268,14 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         return false;
     }
 
+    bool process = handle && !paused;
 
     if (status.MPI_TAG == BROKER_TAG_REPLICA_SYNC) {
         replica_sync_t sync = {0};
 
         MPI_Recv(&sync, (int)sizeof(sync), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && memchr(sync.topic, '\0', sizeof(sync.topic)) != NULL) {
+        if (process && memchr(sync.topic, '\0', sizeof(sync.topic)) != NULL) {
             handle_replica_sync(broker, status.MPI_SOURCE, &sync);
         }
 
@@ -1112,7 +1287,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&hw, (int)sizeof(hw), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && memchr(hw.topic, '\0', sizeof(hw.topic)) != NULL) {
+        if (process && memchr(hw.topic, '\0', sizeof(hw.topic)) != NULL) {
             handle_replica_hw(broker, status.MPI_SOURCE, &hw);
         }
 
@@ -1124,7 +1299,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&append, (int)sizeof(append), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle) {
+        if (process) {
             if (memchr(append.topic, '\0', sizeof(append.topic)) != NULL) {
                 handle_replica_append(broker, status.MPI_SOURCE, &append);
             }
@@ -1138,7 +1313,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&ack, (int)sizeof(ack), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && memchr(ack.topic, '\0', sizeof(ack.topic)) != NULL) {
+        if (process && memchr(ack.topic, '\0', sizeof(ack.topic)) != NULL) {
             handle_replica_ack(broker, status.MPI_SOURCE, &ack);
         }
 
@@ -1151,7 +1326,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
         MPI_Recv(&ack, (int)sizeof(ack), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle) {
+        if (process) {
             if (broker->rank == BROKER_COORDINATOR_RANK) {
                 metadata_tracking_ack(broker, ack.version, ack.status);
             }
@@ -1172,7 +1347,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         metadata_update_t update = {0};
         MPI_Recv(&update, (int)sizeof(update), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle && broker->rank == BROKER_COORDINATOR_RANK) {
+        if (process && broker->rank == BROKER_COORDINATOR_RANK) {
             pthread_mutex_lock(&broker->topic_lock);
 
             if (broker_apply_isr_update(broker, status.MPI_SOURCE, &update) != 0) {
@@ -1185,57 +1360,39 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
         return true;
     }
 
-    // 2. Recibir actualizaciones de metadatos.
     if (status.MPI_TAG == BROKER_TAG_METADATA) {
         metadata_update_t update = {0};
 
         MPI_Recv(&update, (int)sizeof(update), MPI_BYTE, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-        if (handle) {
-            int rc = -1;
+        if (!handle) {
+            return true;
+        }
 
-            pthread_mutex_lock(&broker->topic_lock);
+        if (paused) {
+            pending_metadata_t *item = malloc(sizeof(*item));
 
-            // Solo el coordinador puede enviar actualizaciones.
-            if (status.MPI_SOURCE == BROKER_COORDINATOR_RANK) {
+            if (!item) {
+                fprintf(stderr, "[broker %d] Error reservando metadata pendiente\n", broker->rank);
 
-                rc = apply_update(broker->cluster_metadata, &update);
+                broker_request_shutdown(broker);
 
-                if (rc >= 0) {
-                    if (partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank) != 0) {
-                        fprintf(stderr, "[broker %d] Error abriendo logs del topic %s\n", broker->rank, update.topic);
-                        rc = -1;
+                return true;
+            }
 
-                    } else if (cluster_metadata_save(broker->cluster_metadata, broker->storage_path) != 0) {
-                        fprintf(stderr, "[broker %d] Error persistiendo metadata version %llu\n", broker->rank, (unsigned long long)update.version);
-                        rc = -1;
-                    }
-                } else {
-                    fprintf(stderr, "[broker %d] Error aplicando metadata version %llu\n", broker->rank, (unsigned long long)update.version);
-                }
+            item->source = status.MPI_SOURCE;
+            item->update = update;
+            item->next = NULL;
+
+            if (tail) {
+                tail->next = item;
             } else {
-                fprintf(stderr, "[broker %d] Metadata rechazada desde broker %d\n", broker->rank, status.MPI_SOURCE);
+                head = item;
             }
 
-            pthread_mutex_unlock(&broker->topic_lock);
-
-            if (rc == 0 && (update.type == MD_CREATE_TOPIC || update.type == MD_LEADER_CHANGE)) {
-                for (int rank = 0; rank < broker->world_size; rank++) {
-                    if (rank != broker->rank) {
-                        broker_request_replica_sync(broker, rank);
-                    }
-                }
-            }
-
-            // 3. Confirmar el resultado al coordinador.
-            // rc == 0: actualización aplicada.
-            // rc == 1: actualización ya aplicada.
-            // rc < 0: error.
-            int ack_status = (rc >= 0) ? 0 : -1;
-
-            if (send_metadata_ack(broker, status.MPI_SOURCE, update.version, ack_status) != 0) {
-                fprintf(stderr, "[broker %d] No se pudo encolar ACK\n", broker->rank);
-            }
+            tail = item;
+        } else {
+            handle_metadata_update(broker, status.MPI_SOURCE, &update);
         }
 
         return true;
@@ -1246,7 +1403,7 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 
     MPI_Recv(&payload, 1, MPI_INT, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-    if (handle) {
+    if (handle && (!paused || mpi_allowed_while_paused(status.MPI_TAG))) {
         mpi_handle_message(broker, status.MPI_SOURCE, status.MPI_TAG);
     }
 
@@ -1254,29 +1411,90 @@ static bool mpi_receive_one(broker_t *broker, bool handle) {
 }
 
 
-// mpi_ut: main loop of the MPI thread, flushing the outbox and receiving messages
+// Administra los envios y recepciones MPI sin bloquear la comunicacion.
 static void *mpi_loop(void *arg) {
     broker_t *broker = arg;
-    const struct timespec nap = {.tv_sec = 0, .tv_nsec = 1000000L};
+
+    const struct timespec nap = {
+        .tv_sec = 0,
+        .tv_nsec = 1000000L
+    };
+
+    mpi_outgoing_t pending[BROKER_OUTBOX_CAPACITY];
+    MPI_Request requests[BROKER_OUTBOX_CAPACITY];
+    int payloads[BROKER_OUTBOX_CAPACITY];
+
+    int count = 0;
+    MPI_Request shutdown_request = MPI_REQUEST_NULL;
+    bool shutdown_started = false;
 
     for (;;) {
-        mpi_flush_outbox(broker);
+        bool progress = false;
 
-        pthread_mutex_lock(&broker->outbox_lock);
-        bool done = broker->outbox_stop && broker->outbox_count == 0;
-        pthread_mutex_unlock(&broker->outbox_lock);
-        if (done) {
-            break;
+        // Comprobar si finalizaron los envios pendientes.
+        if (count > 0) {
+            int completed = 0;
+
+            MPI_Testall(count, requests, &completed, MPI_STATUSES_IGNORE);
+
+            if (completed) {
+                count = 0;
+                progress = true;
+            }
         }
 
-        if (!mpi_receive_one(broker, true)) {
+        pthread_mutex_lock(&broker->outbox_lock);
+        bool stopping = broker->outbox_stop;
+        pthread_mutex_unlock(&broker->outbox_lock);
+
+        // Recibir mensajes mientras los envios siguen pendientes.
+        for (int i = 0; i < BROKER_OUTBOX_CAPACITY; i++) {
+            if (!mpi_receive_one(broker, !stopping)) {
+                break;
+            }
+
+            progress = true;
+        }
+
+        // Iniciar otro lote solamente cuando termino el anterior.
+        if (count == 0) {
+            count = mpi_flush_outbox(broker, pending, requests, payloads);
+
+            if (count > 0) {
+                progress = true;
+            }
+        }
+
+        pthread_mutex_lock(&broker->outbox_lock);
+        bool done = broker->outbox_stop && broker->outbox_count == 0 && count == 0;
+        pthread_mutex_unlock(&broker->outbox_lock);
+
+        // Mantener las recepciones hasta que todos los brokers
+        // hayan terminado sus envios.
+        if (done && !shutdown_started) {
+            MPI_Ibarrier(MPI_COMM_WORLD, &shutdown_request);
+            shutdown_started = true;
+        }
+
+        if (shutdown_started) {
+            int completed = 0;
+
+            MPI_Test(&shutdown_request, &completed, MPI_STATUS_IGNORE);
+
+            if (completed) {
+                break;
+            }
+        }
+
+        if (!progress) {
             nanosleep(&nap, NULL);
         }
     }
 
-    // comm: receive any remaining messages without handling them
+    // Descartar cualquier mensaje restante.
     while (mpi_receive_one(broker, false)) {
     }
+
     return NULL;
 }
 
@@ -1393,6 +1611,66 @@ static void handle_create_topic(broker_t *broker, const request_t *request, resp
     pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Selecciona la particion correspondiente a la solicitud.
+static int select_produce_partition(broker_t *broker, topic_t *topic, const request_t *request) {
+    int key_size = (int)strlen(request->key);
+    int partition_id = topic_partition_for_key(topic, request->key, key_size);
+
+    if (key_size == 0) {
+        int local = 0;
+
+        for (int i = 0; i < topic->num_partitions; i++) {
+            if (partition_is_leader(&topic->partitions[i], broker->rank)) {
+                local++;
+            }
+        }
+
+        int skip = local > 0 ? partition_id % local : 0;
+
+        for (int i = 0; local > 0 && i < topic->num_partitions; i++) {
+            if (partition_is_leader(&topic->partitions[i], broker->rank) && skip-- == 0) {
+                partition_id = i;
+                break;
+            }
+        }
+    }
+
+    return partition_id;
+}
+
+// Consulta el lider sin almacenar ningun mensaje.
+static void handle_produce_route(broker_t *broker, const request_t *request, response_t *response) {
+    response->status = PROTO_STATUS_ERR;
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_INVALID_STATE);
+        return;
+    }
+
+    pthread_mutex_lock(&broker->topic_lock);
+    topic_t *topic = find_topic(broker->cluster_metadata, request->topic);
+
+    if (topic == NULL) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        goto done;
+    }
+
+    int partition_id = select_produce_partition(broker, topic, request);
+    partition_t *partition = topic_get_partition(topic, partition_id);
+
+    if (partition == NULL) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        goto done;
+    }
+
+    response->status = PROTO_STATUS_OK;
+    response->partition_id = partition_id;
+    snprintf(response->text_info, sizeof(response->text_info), "Leader: %d", partition->leader_rank);
+
+    done:
+        pthread_mutex_unlock(&broker->topic_lock);
+}
+
 // Maneja una solicitud de producción de mensajes.
 static void handle_produce(broker_t *broker, const request_t *request, response_t *response) {
     response->status = PROTO_STATUS_ERR;
@@ -1420,28 +1698,7 @@ static void handle_produce(broker_t *broker, const request_t *request, response_
     }
 
     int key_size = (int)strlen(request->key);
-    int partition_id = topic_partition_for_key(topic, request->key, key_size);
-
-    // Sin clave cualquier partición sirve, pero este broker solo puede escribir
-    // en las que lidera. El turno se reparte entre esas para que queden parejas
-    if (key_size == 0) {
-        int local = 0;
-
-        for (int i = 0; i < topic->num_partitions; i++) {
-            if (partition_is_leader(&topic->partitions[i], broker->rank)) {
-                local++;
-            }
-        }
-
-        int skip = local > 0 ? partition_id % local : 0;
-
-        for (int i = 0; local > 0 && i < topic->num_partitions; i++) {
-            if (partition_is_leader(&topic->partitions[i], broker->rank) && skip-- == 0) {
-                partition_id = i;
-                break;
-            }
-        }
-    }
+    int partition_id = select_produce_partition(broker, topic, request);
 
     partition_t *partition = topic_get_partition(topic, partition_id);
 
@@ -1612,18 +1869,25 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
 
         consumer_group_t *group = find_consumer_group(broker, group_id);
         bool authorized = false;
+        bool generation_changed = false;
 
         if (group) {
             pthread_mutex_lock(&group->lock);
 
-            if (request->partition_id >= 0 && request->partition_id < group->partition_count &&
-                group->assignment[request->partition_id] == request->member_id) {
-                for (int i = 0; i < group->member_count; i++) {
-                    if (group->members[i].member_id == request->member_id &&
-                        group->members[i].client_fd == fd) {
+            for (int i = 0; i < group->member_count; i++) {
+                if (group->members[i].member_id == request->member_id &&
+                    group->members[i].client_fd == fd) {
+
+                    if (request->broker_id > 0 &&
+                        request->broker_id != group->generation) {
+                        generation_changed = true;
+                    } else if (request->partition_id >= 0 &&
+                            request->partition_id < group->partition_count &&
+                            group->assignment[request->partition_id] == request->member_id) {
                         authorized = true;
-                        break;
                     }
+
+                    break;
                 }
             }
 
@@ -1631,6 +1895,13 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
         }
 
         pthread_mutex_unlock(&broker->groups_lock);
+
+        if (generation_changed) {
+            response->status = PROTO_STATUS_REBALANCE;
+            snprintf(response->text_info, sizeof(response->text_info), "Consumer group generation changed");
+
+            goto done;
+        }
 
         if (!authorized) {
             snprintf(response->text_info, sizeof(response->text_info),
@@ -1651,8 +1922,20 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
         goto done;
     }
 
+    // Las lecturas deben dirigirse al lider de la particion.
+    if (partition->leader_rank != broker->rank) {
+        response->partition_id = request->partition_id;
+
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Partition %d is led by broker %d",
+            request->partition_id, partition->leader_rank);
+
+        goto done;
+    }
+
     if (partition->log == NULL) {
-        snprintf(response->text_info, sizeof(response->text_info), "Partition is not stored on this broker");
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Partition is not stored on this broker");
         goto done;
     }
 
@@ -1729,6 +2012,248 @@ static int make_group_id(const request_t *request, char *buffer, size_t capacity
         strlen(request->topic), request->topic, request->group);
 
     return written < 0 || (size_t)written >= capacity ? -1 : 0;
+}
+
+// Guarda los offsets confirmados de todos los grupos.
+// Debe ejecutarse con groups_lock adquirido.
+static int save_consumer_offsets(broker_t *broker) {
+    char path[4096];
+    char temp_path[4096];
+
+    int n = snprintf(path, sizeof(path), "%s/consumer_offsets.dat", broker->storage_path);
+
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return -1;
+    }
+
+    n = snprintf(temp_path, sizeof(temp_path), "%s/consumer_offsets.XXXXXX", broker->storage_path);
+
+    if (n < 0 || (size_t)n >= sizeof(temp_path)) {
+        return -1;
+    }
+
+    int fd = mkstemp(temp_path);
+
+    if (fd < 0) {
+        return -1;
+    }
+
+    FILE *file = fdopen(fd, "wb");
+
+    if (!file) {
+        close(fd);
+        unlink(temp_path);
+        return -1;
+    }
+
+    int rc = 0;
+    int count = broker->num_consumer_groups;
+
+    // Guardar la cantidad de grupos.
+    if (fwrite(&count, sizeof(count), 1, file) != 1) {
+        rc = -1;
+    }
+
+    for (int i = 0; i < count && rc == 0; i++) {
+        consumer_group_t *group = broker->consumer_groups[i];
+
+        pthread_mutex_lock(&group->lock);
+
+        int id_length = (int)strlen(group->group_id);
+        int partitions = group->partition_count;
+
+        // Guardar identificador, cantidad de particiones y offsets.
+        if (fwrite(&id_length, sizeof(id_length), 1, file) != 1 ||
+            fwrite(group->group_id, 1, (size_t)id_length, file) != (size_t)id_length ||
+            fwrite(&partitions, sizeof(partitions), 1, file) != 1 ||
+            fwrite(group->committed_offsets, sizeof(long), (size_t)partitions, file) != (size_t)partitions) {
+            rc = -1;
+        }
+
+        pthread_mutex_unlock(&group->lock);
+    }
+
+    if (rc == 0 && fflush(file) != 0) {
+        rc = -1;
+    }
+
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+    }
+
+    if (fclose(file) != 0) {
+        rc = -1;
+    }
+
+    // Reemplazar el archivo anterior solamente si el guardado fue exitoso.
+    if (rc == 0 && rename(temp_path, path) != 0) {
+        rc = -1;
+    }
+
+    if (rc != 0) {
+        unlink(temp_path);
+    }
+
+    return rc;
+}
+
+// Recupera los grupos y sus offsets antes de iniciar los hilos.
+static int load_consumer_offsets(broker_t *broker) {
+    char path[4096];
+
+    int n = snprintf(path, sizeof(path), "%s/consumer_offsets.dat", broker->storage_path);
+
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return -1;
+    }
+
+    FILE *file = fopen(path, "rb");
+
+    if (!file) {
+        return errno == ENOENT ? 0 : -1;
+    }
+
+    int count;
+
+    if (fread(&count, sizeof(count), 1, file) != 1 || count < 0) {
+        fclose(file);
+        return -1;
+    }
+
+    int rc = -1;
+    int original_count = broker->num_consumer_groups;
+
+    for (int i = 0; i < count; i++) {
+        char group_id[PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + 32];
+        int id_length;
+        int partitions;
+
+        if (fread(&id_length, sizeof(id_length), 1, file) != 1 ||
+            id_length <= 0 || (size_t)id_length >= sizeof(group_id)) {
+            goto done;
+        }
+
+        if (fread(group_id, 1, (size_t)id_length, file) != (size_t)id_length) {
+            goto done;
+        }
+
+        group_id[id_length] = '\0';
+
+        if (strlen(group_id) != (size_t)id_length) {
+            goto done;
+        }
+
+        if (fread(&partitions, sizeof(partitions), 1, file) != 1 || partitions <= 0) {
+            goto done;
+        }
+
+        // Recuperar el nombre del topico desde el identificador.
+        char *separator;
+        long topic_length = strtol(group_id, &separator, 10);
+
+        if (separator == group_id || *separator != ':' ||
+            topic_length <= 0 || topic_length >= PROTO_MAX_TOPIC_LEN) {
+            goto done;
+        }
+
+        char *topic_start = separator + 1;
+        size_t remaining = strlen(topic_start);
+
+        if ((size_t)topic_length + 1 >= remaining ||
+            topic_start[topic_length] != ':') {
+            goto done;
+        }
+
+        char topic_name[PROTO_MAX_TOPIC_LEN];
+
+        memcpy(topic_name, topic_start, (size_t)topic_length);
+        topic_name[topic_length] = '\0';
+
+        topic_t *topic = find_topic(broker->cluster_metadata, topic_name);
+
+        if (!topic || topic->num_partitions != partitions ||
+            find_consumer_group(broker, group_id) != NULL) {
+            goto done;
+        }
+
+        // Crear el grupo sin miembros activos.
+        consumer_group_t *group = calloc(1, sizeof(*group));
+
+        if (!group) {
+            goto done;
+        }
+
+        if (group_init(group, group_id, partitions) != 0) {
+            free(group);
+            goto done;
+        }
+
+        if (fread(group->committed_offsets, sizeof(long), (size_t)partitions, file) != (size_t)partitions) {
+            group_destroy(group);
+            free(group);
+            goto done;
+        }
+
+        bool valid = true;
+
+        for (int p = 0; p < partitions; p++) {
+            if (group->committed_offsets[p] < -1) {
+                valid = false;
+                break;
+            }
+        }
+
+        if (!valid) {
+            group_destroy(group);
+            free(group);
+            goto done;
+        }
+
+        // Ampliar el arreglo de grupos si es necesario.
+        if (broker->num_consumer_groups == broker->consumer_groups_capacity) {
+            int capacity = broker->consumer_groups_capacity * 2;
+
+            consumer_group_t **groups = realloc(broker->consumer_groups, (size_t)capacity * sizeof(*groups));
+
+            if (!groups) {
+                group_destroy(group);
+                free(group);
+                goto done;
+            }
+
+            broker->consumer_groups = groups;
+            broker->consumer_groups_capacity = capacity;
+        }
+
+        broker->consumer_groups[broker->num_consumer_groups++] = group;
+    }
+
+    if (fgetc(file) != EOF || ferror(file)) {
+        goto done;
+    }
+
+    rc = 0;
+
+done:
+    fclose(file);
+
+    if (rc != 0) {
+        // Descartar cualquier recuperacion incompleta.
+        while (broker->num_consumer_groups > original_count) {
+            int index = --broker->num_consumer_groups;
+
+            group_destroy(broker->consumer_groups[index]);
+            free(broker->consumer_groups[index]);
+
+            broker->consumer_groups[index] = NULL;
+        }
+
+        return -1;
+    }
+
+    printf("[broker %d] Grupos de consumidores recuperados: %d\n", broker->rank, count);
+
+    return 0;
 }
 
 // Maneja una solicitud de commit de offset de un consumidor.
@@ -1815,6 +2340,89 @@ static void handle_consume_join(broker_t *broker, int fd, const request_t *reque
     pthread_mutex_unlock(&broker->groups_lock);
 }
 
+// Consulta las particiones asignadas a un miembro del grupo.
+static void handle_consume_assignment(broker_t *broker, int fd, const request_t *request, response_t *response) {
+    response->status = PROTO_STATUS_ERR;
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_INVALID_STATE);
+        return;
+    }
+
+    char group_id[PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + 32];
+
+    if (make_group_id(request, group_id, sizeof(group_id)) != 0 || request->member_id <= 0) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_BAD_REQUEST);
+        return;
+    }
+
+    pthread_mutex_lock(&broker->groups_lock);
+
+    consumer_group_t *group = find_consumer_group(broker, group_id);
+
+    if (!group) {
+        pthread_mutex_unlock(&broker->groups_lock);
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        return;
+    }
+
+    pthread_mutex_lock(&group->lock);
+
+    group_member_t *member = NULL;
+
+    for (int i = 0; i < group->member_count; i++) {
+        if (group->members[i].member_id == request->member_id &&
+            group->members[i].client_fd == fd) {
+            member = &group->members[i];
+            break;
+        }
+    }
+
+    if (!member) {
+        snprintf(response->text_info, sizeof(response->text_info), "Invalid group member");
+        goto done;
+    }
+
+    // La consulta de asignaciones tambien indica que el miembro sigue activo.
+    member->last_heartbeat = (long)time(NULL);
+
+    // La consulta se realiza desde una particion inicial.
+    int start = request->partition_id;
+
+    if (start < 0) {
+        start = 0;
+    }
+
+    response->partition_id = -1;
+    response->member_id = member->member_id;
+    response->offset = group->generation;
+
+    for (int p = start; p < group->partition_count; p++) {
+        if (group->assignment[p] == member->member_id) {
+            response->partition_id = p;
+            break;
+        }
+    }
+
+    response->status = PROTO_STATUS_OK;
+
+    if (response->partition_id >= 0) {
+        long committed = group->committed_offsets[response->partition_id];
+
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Assigned partition %d; generation=%d; committed=%ld",
+            response->partition_id, group->generation, committed);
+    } else {
+        snprintf(response->text_info, sizeof(response->text_info),
+            "No more assigned partitions; generation=%d",
+            group->generation);
+    }
+
+    done:
+        pthread_mutex_unlock(&group->lock);
+        pthread_mutex_unlock(&broker->groups_lock);
+}
+
 // Maneja una solicitud de commit de offset de un consumidor.
 static void handle_consume_commit(broker_t *broker, int fd, const request_t *request, response_t *response) {
     response->status = PROTO_STATUS_ERR;
@@ -1843,20 +2451,62 @@ static void handle_consume_commit(broker_t *broker, int fd, const request_t *req
     }
 
     bool valid_member = false;
+    bool generation_changed = false;
+    long previous_offset = -1;
 
     pthread_mutex_lock(&group->lock);
 
     for (int i = 0; i < group->member_count; i++) {
         if (group->members[i].member_id == request->member_id &&
             group->members[i].client_fd == fd) {
+
             valid_member = true;
+
+            if (request->broker_id > 0 &&
+                request->broker_id != group->generation) {
+                generation_changed = true;
+            }
+
             break;
         }
     }
 
+    // Conservar el offset anterior por si falla la persistencia.
+    if (request->partition_id >= 0 &&
+        request->partition_id < group->partition_count) {
+        previous_offset = group->committed_offsets[request->partition_id];
+    }
+
     pthread_mutex_unlock(&group->lock);
 
+    // Rechazar confirmaciones pertenecientes a una generacion anterior.
+    if (generation_changed) {
+        pthread_mutex_unlock(&broker->groups_lock);
+
+        response->status = PROTO_STATUS_REBALANCE;
+
+        snprintf(response->text_info, sizeof(response->text_info), "Consumer group generation changed");
+
+        return;
+    }
+
     int rc = valid_member ? group_commit(group, request->member_id, request->partition_id, request->offset) : -1;
+
+    // Persistir el offset antes de confirmar el COMMIT.
+    if (rc == 0 && save_consumer_offsets(broker) != 0) {
+        pthread_mutex_lock(&group->lock);
+
+        group->committed_offsets[request->partition_id] = previous_offset;
+
+        pthread_mutex_unlock(&group->lock);
+        pthread_mutex_unlock(&broker->groups_lock);
+
+        snprintf(response->text_info, sizeof(response->text_info), "Error persisting committed offset");
+
+        fprintf(stderr, "[broker %d] Error guardando offsets del grupo %s\n", broker->rank, group_id);
+
+        return;
+    }
 
     pthread_mutex_unlock(&broker->groups_lock);
 
@@ -1892,6 +2542,35 @@ static void handle_group_describe(broker_t *broker, const request_t *request, re
     if (!group) {
         pthread_mutex_unlock(&broker->groups_lock);
         snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        return;
+    }
+
+    // Consultar el estado de una particion especifica del grupo.
+    if (request->partition_id >= 0) {
+        pthread_mutex_lock(&group->lock);
+
+        int p = request->partition_id;
+
+        if (p >= group->partition_count) {
+            snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_BAD_REQUEST);
+        } else {
+            long committed = group->committed_offsets[p];
+            int member = group->assignment[p];
+
+            response->partition_id = p;
+            response->member_id = member;
+            response->offset = committed;
+
+            snprintf(response->text_info, sizeof(response->text_info),
+                "Partition %d: member=%d, committed=%ld",
+                p, member, committed);
+
+            response->status = PROTO_STATUS_OK;
+        }
+
+        pthread_mutex_unlock(&group->lock);
+        pthread_mutex_unlock(&broker->groups_lock);
+
         return;
     }
 
@@ -2019,6 +2698,120 @@ static void handle_topic_describe(broker_t *broker, const request_t *request, re
         pthread_mutex_unlock(&broker->topic_lock);
 }
 
+// Consulta las metricas de una particion desde su lider.
+static void handle_partition_describe(broker_t *broker, const request_t *request, response_t *response) {
+    response->status = PROTO_STATUS_ERR;
+
+    if (broker_get_state(broker) != BROKER_STATE_ACTIVE) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_INVALID_STATE);
+        return;
+    }
+
+    pthread_mutex_lock(&broker->topic_lock);
+
+    topic_t *topic = find_topic(broker->cluster_metadata, request->topic);
+
+    if (!topic) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_NOT_FOUND);
+        goto done;
+    }
+
+    if (request->partition_id < 0 ||
+        request->partition_id >= topic->num_partitions) {
+        snprintf(response->text_info, sizeof(response->text_info), "%s", ERR_BAD_REQUEST);
+        goto done;
+    }
+
+    partition_t *partition = &topic->partitions[request->partition_id];
+
+    response->partition_id = partition->partition_id;
+
+    // Las metricas deben obtenerse desde el lider.
+    if (partition->leader_rank != broker->rank) {
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Partition %d is led by broker %d",
+            partition->partition_id, partition->leader_rank);
+
+        goto done;
+    }
+
+    if (!partition->log) {
+        snprintf(response->text_info, sizeof(response->text_info), "Partition log unavailable");
+        goto done;
+    }
+
+    long start = log_start_offset(partition->log);
+    long end = log_next_offset(partition->log);
+    long hw = log_high_watermark(partition->log);
+
+    int written = snprintf(response->text_info, sizeof(response->text_info),
+        "Partition %d: leader=%d, ISR=",
+        partition->partition_id, partition->leader_rank);
+
+    if (written < 0 || (size_t)written >= sizeof(response->text_info)) {
+        goto too_long;
+    }
+
+    size_t used = (size_t)written;
+    bool first = true;
+
+    // Mostrar las replicas sincronizadas.
+    for (int i = 0; i < partition->num_replicas; i++) {
+        if (partition->isr_ranks[i] < 0) {
+            continue;
+        }
+
+        written = snprintf(response->text_info + used,
+            sizeof(response->text_info) - used,
+            "%s%d", first ? "" : ",", partition->isr_ranks[i]);
+
+        if (written < 0 || (size_t)written >= sizeof(response->text_info) - used) {
+            goto too_long;
+        }
+
+        used += (size_t)written;
+        first = false;
+    }
+
+    written = snprintf(response->text_info + used,
+        sizeof(response->text_info) - used,
+        ", log_start=%ld, log_end=%ld, high_watermark=%ld",
+        start, end, hw);
+
+    if (written < 0 || (size_t)written >= sizeof(response->text_info) - used) {
+        goto too_long;
+    }
+
+    // Permite calcular el lag sin interpretar text_info.
+    response->offset = hw;
+    response->status = PROTO_STATUS_OK;
+
+    goto done;
+
+too_long:
+    snprintf(response->text_info, sizeof(response->text_info), "Partition description exceeds response limit");
+
+done:
+    pthread_mutex_unlock(&broker->topic_lock);
+}
+
+// Determina si una solicitud debe ser atendida por el coordinador.
+static bool is_group_operation(const request_t *request) {
+    switch (request->op) {
+        case PROTO_OP_CONSUME_JOIN:
+        case PROTO_OP_CONSUME_COMMIT:
+        case PROTO_OP_CONSUME_ASSIGNMENT:
+        case PROTO_OP_GROUP_DESCRIBE:
+            return true;
+
+        case PROTO_OP_CONSUME_FETCH:
+            return request->group[0] != '\0';
+
+        default:
+            return false;
+    }
+}
+
 
 // Procesa una solicitud binaria recibida desde un cliente TCP.
 static int process_request(broker_t *broker, int fd) {
@@ -2030,15 +2823,35 @@ static int process_request(broker_t *broker, int fd) {
         return -1;
     }
 
+    bool no_ack = request.op == PROTO_OP_PRODUCE && request.acks == PROTO_ACKS_NONE;
+
+    // Un broker pausado solo admite reanudacion y apagado.
+    if (broker_get_state(broker) == BROKER_STATE_PAUSED) {
+        bool resume = request.op == PROTO_OP_BROKER_RESUME &&
+                    request.broker_id == broker->rank;
+
+        bool shutdown = request.op == PROTO_OP_SHUTDOWN;
+
+        if (!resume && !shutdown) {
+            return -1;
+        }
+    }
+
     // Validar la solicitud.
     if (!validate_request(&request)) {
         response.status = PROTO_STATUS_ERR;
         snprintf(response.text_info, sizeof(response.text_info), "%s", ERR_BAD_REQUEST);
 
-        return proto_send_response(fd, &response);
+        return no_ack ? 0 : proto_send_response(fd, &response);
     }
 
     response.status = PROTO_STATUS_ERR;
+
+    // Las operaciones de grupo deben ejecutarse en el coordinador.
+    if (is_group_operation(&request) && broker->rank != BROKER_COORDINATOR_RANK) {
+        snprintf(response.text_info, sizeof(response.text_info), "Group coordinator is broker %d", BROKER_COORDINATOR_RANK);
+        return proto_send_response(fd, &response);
+    }
 
     // Procesar operaciones.
     switch (request.op) {
@@ -2049,9 +2862,17 @@ static int process_request(broker_t *broker, int fd) {
         case PROTO_OP_TOPIC_DESCRIBE:
             handle_topic_describe(broker, &request, &response);
             break;
+            
+        case PROTO_OP_PARTITION_DESCRIBE:
+            handle_partition_describe(broker, &request, &response);
+            break;
 
         case PROTO_OP_CONSUME_JOIN:
             handle_consume_join(broker, fd, &request, &response);
+            break;
+
+        case PROTO_OP_CONSUME_ASSIGNMENT:
+            handle_consume_assignment(broker, fd, &request, &response);
             break;
 
         case PROTO_OP_CONSUME_COMMIT:
@@ -2064,6 +2885,10 @@ static int process_request(broker_t *broker, int fd) {
 
         case PROTO_OP_PRODUCE:
             handle_produce(broker, &request, &response);
+            break;
+
+        case PROTO_OP_PRODUCE_ROUTE:
+            handle_produce_route(broker, &request, &response);
             break;
 
         case PROTO_OP_CONSUME_FETCH:
@@ -2113,7 +2938,7 @@ static int process_request(broker_t *broker, int fd) {
             break;
     }
 
-    return proto_send_response(fd, &response);
+    return no_ack ? 0 : proto_send_response(fd, &response);
 }
 
 // Maneja la desconexión de un cliente TCP, eliminando sus miembros de los grupos de consumidores.
@@ -2378,6 +3203,14 @@ int broker_run(broker_t *broker) {
             broker->rank,
             (unsigned long long)broker->cluster_metadata->version,
             broker->cluster_metadata->num_topics);
+    }
+
+    // Recuperar los offsets persistidos en el coordinador.
+    if (broker->rank == BROKER_COORDINATOR_RANK) {
+        if (load_consumer_offsets(broker) != 0) {
+            fprintf(stderr, "[broker %d] Error recuperando offsets de consumidores\n", broker->rank);
+            goto fail;
+        }
     }
 
     broker->request_queue = malloc(sizeof *broker->request_queue);
