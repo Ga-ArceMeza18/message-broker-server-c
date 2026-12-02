@@ -127,6 +127,9 @@ bool validate_request(const request_t *req)
  if (req->replication_factor < 0)
      return false;
 
+ if (req->retention_bytes < 0)
+     return false;
+
  return true;
 }
 
@@ -147,7 +150,7 @@ size_t encode_request(const request_t *req, unsigned char *buf, size_t buf_cap)
     return 0;
 
  // Calcula el tamaño total en bytes que ocupará
-    size_t necesario = 4 + PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + PROTO_MAX_KEY_LEN + 5 * 4 + 8 + 4 + 1 + 4 + req->value_len;
+    size_t necesario = 4 + PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + PROTO_MAX_KEY_LEN + 5 * 4 + 8 + 8 + 4 + 1 + 4 + req->value_len;
 
     if (buf_cap < necesario)
     return 0;
@@ -169,6 +172,7 @@ size_t encode_request(const request_t *req, unsigned char *buf, size_t buf_cap)
     put_int(buf, &pos, req->partition_id);
     put_int(buf, &pos, req->member_id);
     put_long(buf, &pos, req->offset);
+    put_long(buf, &pos, req->retention_bytes);
     put_int(buf, &pos, (int)req->acks);
 
     buf[pos++] = req->from_beginning ? 1 : 0;
@@ -193,7 +197,7 @@ size_t encode_request(const request_t *req, unsigned char *buf, size_t buf_cap)
     return -1;
 
     // Tamaño mínimo de una petición 
-    size_t minimo = 4 + PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + PROTO_MAX_KEY_LEN + 5 * 4 + 8 + 4 + 1 + 4;
+    size_t minimo = 4 + PROTO_MAX_TOPIC_LEN + PROTO_MAX_GROUP_LEN + PROTO_MAX_KEY_LEN + 5 * 4 + 8 + 8 + 4 + 1 + 4;
    
     if (len < minimo)
     return -1;
@@ -217,6 +221,7 @@ size_t encode_request(const request_t *req, unsigned char *buf, size_t buf_cap)
     out_req->partition_id = get_int(buf, &pos);
     out_req->member_id = get_int(buf, &pos);
     out_req->offset = get_long(buf, &pos);
+    out_req->retention_bytes = get_long(buf, &pos);
     out_req->acks = (proto_acks_t)get_int(buf, &pos);
     out_req->from_beginning = buf[pos++] != 0;
 

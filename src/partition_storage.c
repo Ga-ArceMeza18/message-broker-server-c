@@ -101,7 +101,10 @@ static int open_partition(partition_t *partition, const topic_t *topic, const ch
 
     partition_log_t *log = NULL;
 
-    if (log_open(&log, path, NULL) != LOG_OK) {
+    // El log aplica el retention.bytes del tópico (0 es sin límite)
+    log_config_t config = {LOG_DEFAULT_SEGMENT_BYTES, false, topic->retention_bytes};
+
+    if (log_open(&log, path, &config) != LOG_OK) {
         free(path);
         return -1;
     }

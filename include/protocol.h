@@ -54,6 +54,7 @@ typedef struct {
     char key[PROTO_MAX_KEY_LEN];
     int partitions;
     int replication_factor;
+    long retention_bytes; // retention.bytes del tópico, 0 es sin límite
     int broker_id;
     int partition_id;
     int member_id;

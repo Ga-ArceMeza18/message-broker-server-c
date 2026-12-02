@@ -6,6 +6,7 @@
 
 #include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -305,7 +306,7 @@ static bool test_concurrent_appends(void) {
     char dir[DIR_SIZE];
     make_temp_dir(dir, sizeof(dir));
     partition_log_t* log;
-    log_config_t config = {4096, false}; // segmentos pequeños para que también cambie de segmento
+    log_config_t config = {4096, false, 0}; // segmentos pequeños para que también cambie de segmento
 
     if (log_open(&log, dir, &config) != LOG_OK || log_set_leader(log, 0) != LOG_OK) {
         remove_temp_dir(dir);
@@ -451,7 +452,7 @@ static bool test_segments_roll(void) {
     char dir[DIR_SIZE];
     make_temp_dir(dir, sizeof(dir));
     partition_log_t* log;
-    log_config_t config = {200, false};
+    log_config_t config = {200, false, 0};
 
     bool ok = log_open(&log, dir, &config) == LOG_OK;
     ok = ok && log_set_leader(log, 0) == LOG_OK && append_numbered(log, 50);
@@ -535,6 +536,182 @@ static bool test_out_of_range(void) {
     return ok;
 }
 
+// Revisa que en offset esté "mensaje <offset>", como los escribe append_numbered
+static bool read_is_numbered(partition_log_t* log, long offset) {
+    message_t msg;
+    int count = 0;
+
+    if (log_read(log, offset, &msg, 1, &count) != LOG_OK || count != 1) {
+        return false;
+    }
+
+    char text[32];
+    snprintf(text, sizeof(text), "mensaje %ld", offset);
+    bool ok = message_is(&msg, offset, text);
+    message_destroy(&msg);
+    return ok;
+}
+
+// Comprueba que la retención borra los segmentos viejos, que los offsets no se
+// reutilizan y que un offset borrado da error
+static bool test_retention_deletes_old_segments(void) {
+    char dir[DIR_SIZE];
+    make_temp_dir(dir, sizeof(dir));
+    partition_log_t* log;
+    message_t msg;
+    int count = 0;
+
+    // Sin segment_bytes el log usaría 1 MiB, más que el límite, así que los
+    // achica a la mitad del límite (300 bytes)
+    log_config_t config = {0, false, 600};
+
+    bool ok = log_open(&log, dir, &config) == LOG_OK;
+    ok = ok && log_set_leader(log, 0) == LOG_OK && append_numbered(log, 100);
+
+    long start = log_start_offset(log);
+
+    // Queda por debajo del límite más el segmento actual, que nunca se borra
+    ok = ok && start > 0 && log_size_bytes(log) <= 600 + 300;
+    ok = ok && log_next_offset(log) == 100;
+
+    // Lo borrado da error y lo que queda se lee con su offset original
+    ok = ok && log_read(log, start - 1, &msg, 1, &count) == LOG_ERR_OFFSET;
+    ok = ok && read_is_numbered(log, start) && read_is_numbered(log, 99);
+
+    // El siguiente mensaje sigue la numeración, no reutiliza offsets borrados
+    ok = ok && append_text(log, NULL, "mensaje 100") == 100;
+
+    log_destroy(log);
+    remove_temp_dir(dir);
+    return ok;
+}
+
+// Comprueba que la retención no borra lo que está por encima del high
+// watermark, porque una réplica podría no tenerlo todavía
+static bool test_retention_respects_hw(void) {
+    char dir[DIR_SIZE];
+    make_temp_dir(dir, sizeof(dir));
+    partition_log_t* log;
+    log_config_t config = {200, false, 600};
+    int deleted = -1;
+
+    bool ok = log_open(&log, dir, &config) == LOG_OK;
+    ok = ok && log_set_leader(log, 1) == LOG_OK && append_numbered(log, 100);
+
+    // La réplica no ha confirmado nada, entonces no se borra nada
+    ok = ok && log_high_watermark(log) == 0 && log_start_offset(log) == 0;
+
+    // Cuando la réplica confirma, la retención ya puede borrar
+    ok = ok && log_replica_ack(log, 0, 100) == LOG_OK;
+    ok = ok && log_apply_retention(log, &deleted) == LOG_OK && deleted > 0;
+    ok = ok && log_start_offset(log) > 0 && log_size_bytes(log) <= 600 + 200;
+
+    log_destroy(log);
+    remove_temp_dir(dir);
+    return ok;
+}
+
+// Comprueba que después de borrar y reabrir el log sigue desde donde quedó. Al
+// abrirse aplica la retención otra vez, así que puede borrar un segmento más
+// que quedó pendiente, pero nunca vuelve atrás
+static bool test_retention_survives_reopen(void) {
+    char dir[DIR_SIZE];
+    make_temp_dir(dir, sizeof(dir));
+    partition_log_t* log;
+    log_config_t config = {200, false, 600};
+
+    bool ok = log_open(&log, dir, &config) == LOG_OK;
+    ok = ok && log_set_leader(log, 0) == LOG_OK && append_numbered(log, 100);
+
+    long start = log_start_offset(log);
+    ok = ok && start > 0 && log_destroy(log) == LOG_OK;
+
+    ok = ok && log_open(&log, dir, &config) == LOG_OK;
+
+    long reopened = log_start_offset(log);
+    ok = ok && reopened >= start && log_size_bytes(log) <= 600;
+    ok = ok && log_next_offset(log) == 100 && log_high_watermark(log) == 100;
+    ok = ok && read_is_numbered(log, reopened) && read_is_numbered(log, 99);
+
+    log_destroy(log);
+    remove_temp_dir(dir);
+    return ok;
+}
+
+typedef struct {
+    partition_log_t* log;
+    atomic_bool* done;
+    bool ok;
+    int reads;
+} RetentionReaderArgs;
+
+// Lector que lee una y otra vez desde el primer offset disponible mientras la
+// retención borra. Solo puede recibir el mensaje correcto o LOG_ERR_OFFSET
+static void* retention_reader(void* arg) {
+    RetentionReaderArgs* args = arg;
+    message_t msgs[8];
+
+    while (!atomic_load(args->done) && args->ok) {
+        long start = log_start_offset(args->log);
+        int count = 0;
+        log_status_t status = log_read(args->log, start, msgs, 8, &count);
+
+        if (status == LOG_ERR_OFFSET) {
+            continue; // se borró entre que se pidió el inicio y se leyó
+        }
+
+        args->ok = status == LOG_OK;
+
+        for (int i = 0; i < count && args->ok; i++) {
+            char text[32];
+            snprintf(text, sizeof(text), "mensaje %ld", start + i);
+            args->ok = message_is(&msgs[i], start + i, text);
+        }
+
+        destroy_messages(msgs, count);
+        args->reads++;
+    }
+
+    return NULL;
+}
+
+// Comprueba que la retención borra segmentos mientras otros hilos leen, sin que
+// un lector reciba un error de disco ni un mensaje equivocado
+static bool test_retention_while_reading(void) {
+    char dir[DIR_SIZE];
+    make_temp_dir(dir, sizeof(dir));
+    partition_log_t* log;
+    log_config_t config = {200, false, 600};
+    atomic_bool done = false;
+
+    if (log_open(&log, dir, &config) != LOG_OK || log_set_leader(log, 0) != LOG_OK) {
+        remove_temp_dir(dir);
+        return false;
+    }
+
+    pthread_t readers[4];
+    RetentionReaderArgs args[4];
+
+    for (int i = 0; i < 4; i++) {
+        args[i] = (RetentionReaderArgs){log, &done, true, 0};
+        pthread_create(&readers[i], NULL, retention_reader, &args[i]);
+    }
+
+    bool ok = append_numbered(log, 5000);
+    atomic_store(&done, true);
+
+    for (int i = 0; i < 4; i++) {
+        pthread_join(readers[i], NULL);
+        ok = ok && args[i].ok;
+    }
+
+    ok = ok && log_start_offset(log) > 4000;
+
+    log_destroy(log);
+    remove_temp_dir(dir);
+    return ok;
+}
+
 int main(void) {
     SimpleTest tests[] = {
         {"Los offsets empiezan en 0 y son consecutivos", test_append_assigns_offsets},
@@ -547,7 +724,11 @@ int main(void) {
         {"Sin checkpoint no se muestra nada sin líder", test_recover_without_checkpoint},
         {"El log cambia de segmento y se lee igual", test_segments_roll},
         {"La réplica copia los registros del líder", test_replica_copies_leader},
-        {"Se rechazan offsets fuera de rango", test_out_of_range}
+        {"Se rechazan offsets fuera de rango", test_out_of_range},
+        {"La retención borra segmentos viejos sin reutilizar offsets", test_retention_deletes_old_segments},
+        {"La retención no borra por encima del high watermark", test_retention_respects_hw},
+        {"Después de la retención el log se reabre igual", test_retention_survives_reopen},
+        {"La retención borra mientras otros hilos leen", test_retention_while_reading}
     };
 
     int total = sizeof(tests) / sizeof(tests[0]);

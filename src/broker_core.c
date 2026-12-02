@@ -1562,6 +1562,16 @@ static void handle_create_topic(broker_t *broker, const request_t *request, resp
         return;
     }
 
+    // El retention.bytes se pone antes de abrir los logs y de guardar los
+    // metadatos, para que ambos lo usen
+    topic_t *created = find_topic(broker->cluster_metadata, request->topic);
+
+    if (created != NULL) {
+        pthread_rwlock_wrlock(&broker->cluster_metadata->lock);
+        created->retention_bytes = request->retention_bytes;
+        pthread_rwlock_unlock(&broker->cluster_metadata->lock);
+    }
+
     rc = partition_storage_open(broker->cluster_metadata, broker->storage_path, broker->rank);
 
     if (rc != 0) {
@@ -1587,7 +1597,7 @@ static void handle_create_topic(broker_t *broker, const request_t *request, resp
         update.num_partitions = request->partitions;
         update.replication_factor = request->replication_factor;
         update.num_brokers = broker->world_size;
-        update.retention_bytes = 0;
+        update.retention_bytes = request->retention_bytes;
 
         int tracking_rc = metadata_tracking_start(broker, update.version);
         int broadcast_rc = -1;
@@ -1939,10 +1949,19 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
         goto done;
     }
 
-    long offset = request->from_beginning ? log_start_offset(partition->log) : request->offset;
+    long start = log_start_offset(partition->log);
+    long offset = request->from_beginning ? start : request->offset;
     long hw = log_high_watermark(partition->log);
 
-    if (offset < log_start_offset(partition->log) || offset > hw) {
+    // Política de retención: si el offset pedido ya se borró, se sigue desde el
+    // primer offset disponible. response->offset dice desde dónde se leyó
+    bool skipped = offset < start;
+
+    if (skipped) {
+        offset = start;
+    }
+
+    if (offset > hw) {
         snprintf(response->text_info, sizeof(response->text_info), "Offset outside readable range");
         goto done;
     }
@@ -1980,7 +1999,14 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
     response->offset = msg.offset;
     response->status = PROTO_STATUS_OK;
 
-    snprintf(response->text_info, sizeof(response->text_info), "Message fetched at offset %ld", msg.offset);
+    if (skipped) {
+        snprintf(response->text_info, sizeof(response->text_info),
+            "Offset %ld deleted by retention; message fetched at first available offset %ld",
+            request->offset, msg.offset);
+    } else {
+        snprintf(response->text_info, sizeof(response->text_info), "Message fetched at offset %ld", msg.offset);
+    }
+
     message_destroy(&msg);
 
     done:
