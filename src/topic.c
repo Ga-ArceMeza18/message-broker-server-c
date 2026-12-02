@@ -191,6 +191,15 @@ int topic_open_logs(topic_t* t, int my_rank, const char* data_dir, const log_con
         return -1;
     }
 
+    // La retención es del tópico, se le pasa a cada log aunque config no la traiga
+    log_config_t topic_config = {LOG_DEFAULT_SEGMENT_BYTES, false, 0};
+
+    if (config != NULL) {
+        topic_config = *config;
+    }
+
+    topic_config.retention_bytes = t->retention_bytes;
+
     for (int i = 0; i < t->num_partitions; i++) {
         partition_t* p = &t->partitions[i];
 
@@ -201,7 +210,7 @@ int topic_open_logs(topic_t* t, int my_rank, const char* data_dir, const log_con
         char dir[TOPIC_PATH_MAX];
         int n = snprintf(dir, sizeof(dir), "%s/%s-%d", data_dir, t->name, p->partition_id);
 
-        if (n < 0 || (size_t)n >= sizeof(dir) || log_open(&p->log, dir, config) != LOG_OK) {
+        if (n < 0 || (size_t)n >= sizeof(dir) || log_open(&p->log, dir, &topic_config) != LOG_OK) {
             p->log = NULL;
             return -1;
         }

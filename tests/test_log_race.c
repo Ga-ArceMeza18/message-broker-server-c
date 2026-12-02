@@ -222,7 +222,7 @@ static bool test_concurrent_offsets_on_disk(void) {
     char dir[DIR_SIZE];
     make_temp_dir(dir, sizeof(dir));
     partition_log_t* log;
-    log_config_t config = {RACE_SEGMENT_BYTES, false};
+    log_config_t config = {RACE_SEGMENT_BYTES, false, 0};
 
     if (log_open(&log, dir, &config) != LOG_OK || log_set_leader(log, 0) != LOG_OK) {
         remove_temp_dir(dir);

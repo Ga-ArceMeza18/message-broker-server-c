@@ -548,6 +548,62 @@ static log_status_t roll_segment_locked(partition_log_t* log) {
     return create_segment(log, log->next_offset);
 }
 
+// Bytes de todos los segmentos. Se llama con lock tomado
+static long total_bytes_locked(const partition_log_t* log) {
+    long total = 0;
+
+    for (int i = 0; i < log->num_segments; i++) {
+        total += log->segments[i].size;
+    }
+
+    return total;
+}
+
+// Borra los segmentos más viejos mientras la partición pase de retention_bytes.
+// Solo borra un segmento si el siguiente empieza por debajo del high watermark,
+// así no se pierde nada que alguna réplica sincronizada todavía no tenga, y
+// nunca toca el segmento actual. Devuelve cuántos borró. Se llama con lock tomado
+static int apply_retention_locked(partition_log_t* log) {
+    if (log->config.retention_bytes <= 0) {
+        return 0;
+    }
+
+    long total = total_bytes_locked(log);
+    int deleted = 0;
+
+    while (log->num_segments > 1 && total > log->config.retention_bytes
+        && log->segments[1].base_offset <= log->high_watermark) {
+        segment_t old = log->segments[0];
+
+        // Se saca del índice con segments_lock en modo escritura: espera a que
+        // terminen los lectores que están usando el segmento, y los que lleguen
+        // después ya no lo encuentran y reciben LOG_ERR_OFFSET
+        pthread_rwlock_wrlock(&log->segments_lock);
+        memmove(&log->segments[0], &log->segments[1], (size_t)(log->num_segments - 1) * sizeof(segment_t));
+        log->num_segments--;
+        log->log_start_offset = log->segments[0].base_offset;
+        close(old.fd);
+        pthread_rwlock_unlock(&log->segments_lock);
+
+        // El archivo se borra cuando ya nadie lo puede leer
+        char path[LOG_PATH_MAX];
+
+        if (segment_path(log, old.base_offset, path, sizeof(path)) == 0) {
+            unlink(path);
+        }
+
+        free(old.positions);
+        total -= old.size;
+        deleted++;
+    }
+
+    if (deleted > 0) {
+        fsync_dir(log->dir);
+    }
+
+    return deleted;
+}
+
 // Quita lo que haya alcanzado a escribirse de un registro que falló, para no
 // dejar uno a medias. Si ni eso se puede, el archivo ya no coincide con el
 // índice y el log deja de aceptar escrituras. Se llama con lock tomado
@@ -569,6 +625,8 @@ static log_status_t append_locked(partition_log_t* log, const unsigned char* rec
             return status;
         }
 
+        // El segmento anterior ya quedó completo y la retención lo puede borrar
+        apply_retention_locked(log);
         active = &log->segments[log->num_segments - 1];
     }
 
@@ -687,6 +745,17 @@ log_status_t log_open(partition_log_t** out, const char* dir, const log_config_t
         }
 
         log->config.fsync_each_append = config->fsync_each_append;
+
+        if (config->retention_bytes > 0) {
+            log->config.retention_bytes = config->retention_bytes;
+        }
+    }
+
+    // Con segmentos más grandes que el límite nunca habría uno viejo que borrar
+    long retention = log->config.retention_bytes;
+
+    if (retention > 0 && log->config.segment_bytes > retention) {
+        log->config.segment_bytes = retention / 2 > 0 ? retention / 2 : 1;
     }
 
     // La espera del high watermark usa el reloj monotónico, así no le afecta
@@ -714,6 +783,11 @@ log_status_t log_open(partition_log_t** out, const char* dir, const log_config_t
         log_free(log);
         return status;
     }
+
+    // Por si el límite bajó desde la última vez que se abrió
+    pthread_mutex_lock(&log->lock);
+    apply_retention_locked(log);
+    pthread_mutex_unlock(&log->lock);
 
     *out = log;
     return LOG_OK;
@@ -1238,6 +1312,30 @@ log_status_t log_flush(partition_log_t* log) {
 
     pthread_mutex_unlock(&log->lock);
     return status;
+}
+
+log_status_t log_apply_retention(partition_log_t* log, int* deleted) {
+    if (log == NULL) {
+        return LOG_ERR_ARGS;
+    }
+
+    pthread_mutex_lock(&log->lock);
+    int count = log->closed ? 0 : apply_retention_locked(log);
+    pthread_mutex_unlock(&log->lock);
+
+    if (deleted != NULL) {
+        *deleted = count;
+    }
+
+    return LOG_OK;
+}
+
+long log_size_bytes(partition_log_t* log) {
+    pthread_mutex_lock(&log->lock);
+    long value = total_bytes_locked(log);
+    pthread_mutex_unlock(&log->lock);
+
+    return value;
 }
 
 bool log_is_leader(partition_log_t* log) {

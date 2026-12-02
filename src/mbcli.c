@@ -25,6 +25,7 @@ typedef struct {
     bool has_value;
     int partitions;
     int replication_factor;
+    long retention_bytes;
     int broker_id;
     int partition_id;
     long offset;
@@ -54,7 +55,7 @@ static void print_usage(const char *prog)
 fprintf(stderr,
         "Uso: %s [--host <host>] [--port <puerto>] [--base-port <puerto>] <comando> [opciones]\n"
         "Comandos:\n"
-        "  topic-create    --topic <nombre> --partitions <n> --replication <n>\n"
+        "  topic-create    --topic <nombre> --partitions <n> --replication <n> [--retention <bytes>]\n"
         "  topic-list\n"
         "  topic-describe  --topic <nombre>\n"
         "  produce         --topic <nombre> [--key <k>] [--value <texto>] [--acks 0|1|all]\n"
@@ -182,6 +183,10 @@ if (strcmp(arg, "--host") == 0 && i + 1 < argc) {
     if (!parse_int_arg(argv[++i], &opts->partition_id))
         return false;
 
+} else if (strcmp(arg, "--retention") == 0 && i + 1 < argc) {
+    if (!parse_long_arg(argv[++i], &opts->retention_bytes) || opts->retention_bytes < 0)
+        return false;
+
 } else if (strcmp(arg, "--offset") == 0 && i + 1 < argc) {
     if (!parse_long_arg(argv[++i], &opts->offset))
         return false;
@@ -267,6 +272,7 @@ if (!map_command_op(opts->cmd, &req->op)) {
 
     req->partitions = opts->partitions;
     req->replication_factor = opts->replication_factor;
+    req->retention_bytes = opts->retention_bytes;
     req->broker_id = opts->broker_id;
     req->partition_id = opts->partition_id;
     req->offset = opts->offset;

@@ -36,7 +36,15 @@ typedef enum {
 typedef struct {
     long segment_bytes; // tamaño a partir del cual se empieza otro segmento
     bool fsync_each_append; // true hace fsync después de cada escritura
+    long retention_bytes; // máximo de bytes de la partición, 0 es sin límite
 } log_config_t;
+
+// Retención: cuando la partición pasa de retention_bytes se borran sus
+// segmentos más viejos completos. Nunca se borra el segmento actual ni mensajes
+// por encima del high watermark. Los offsets no se reutilizan, el log solo
+// avanza su log_start_offset, y leer un offset borrado da LOG_ERR_OFFSET.
+// Si retention_bytes es menor que segment_bytes, los segmentos se achican a la
+// mitad de retention_bytes, porque si no nunca habría un segmento viejo que borrar
 
 typedef struct partition_log partition_log_t;
 
@@ -103,10 +111,16 @@ log_status_t log_wait_hw(partition_log_t* log, long offset, int timeout_ms);
 // Hace fsync del segmento actual y guarda el high watermark
 log_status_t log_flush(partition_log_t* log);
 
+// Aplica la retención. El log ya la aplica solo al abrirse y cada vez que
+// empieza un segmento nuevo. deleted puede ser NULL; si no, recibe cuántos
+// segmentos se borraron
+log_status_t log_apply_retention(partition_log_t* log, int* deleted);
+
 // Consultas
 bool log_is_leader(partition_log_t* log);
 long log_next_offset(partition_log_t* log);
 long log_high_watermark(partition_log_t* log);
 long log_start_offset(partition_log_t* log);
+long log_size_bytes(partition_log_t* log); // bytes de todos los segmentos
 
 #endif
