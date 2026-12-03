@@ -109,4 +109,19 @@ clean:
 clean-data:
 	rm -rf data
 
-.PHONY: all test run clean clean-data sinproteccion sinproteccion-tsan
+
+PYTHON ?= python3
+BENCH_ARGS ?=
+CSV ?= escala_brokers.csv
+EXPERIMENT ?= escala_brokers
+ENV ?= local
+
+bench: build/mbbench
+	./build/mbbench $(BENCH_ARGS) --env $(ENV) --csv $(CSV)
+	$(PYTHON) metrics/metrics.py $(CSV) --experiment $(EXPERIMENT)
+
+metrics:
+	$(PYTHON) metrics/metrics.py $(CSV) --experiment $(EXPERIMENT)
+
+
+.PHONY: all test run clean clean-data sinproteccion sinproteccion-tsan bench metrics
