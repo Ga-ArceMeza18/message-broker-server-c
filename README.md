@@ -85,223 +85,199 @@ Esperar a que `mpirun` termine. Para recuperar datos, iniciar nuevamente con la 
 
 ## 5. Ejecución multinodo
 
-Ejemplo con dos máquinas Linux, `nodoA` y `nodoB` (sustituir por nombres DNS/IP reales). Se necesitan Open MPI compatible, ejecutables compilados en ambos nodos, rutas equivalentes, acceso SSH sin interacción y puertos TCP accesibles entre máquinas. MPI también requiere conectividad para sus propios canales. Usar una red privada autorizada; el servicio TCP no debe exponerse a Internet.
+Para ejecutar el sistema en un ambiente multinodo se necesitan dos computadoras con Linux conectadas a una misma red local.
 
-### 5.1. Prueba multinodo en vivo
+Se utilizará la siguiente distribución de brokers:
 
-Esta prueba permite demostrar el funcionamiento del sistema distribuido utilizando dos computadoras físicas conectadas a una misma red local, con tres brokers distribuidos entre ambas.
-
-#### Distribución de los brokers
-
-| Computadora | Dirección IP de ejemplo | Rank MPI | Puerto |
+| Computadora | Dirección IP | Broker | Puerto |
 |---|---|---|---|
-| A | 192.168.1.10 | 0 (coordinador) | 9000 |
+| A | 192.168.1.10 | 0 | 9000 |
 | A | 192.168.1.10 | 1 | 9001 |
 | B | 192.168.1.11 | 2 | 9002 |
 
-Las direcciones IP deben sustituirse por las correspondientes a las computadoras utilizadas.
+Las direcciones IP son ejemplos y deben sustituirse por las correspondientes a cada computadora.
 
-#### Preparación del ambiente
+### 5.1. Preparación del ambiente
 
-En ambas computadoras, instalar las dependencias necesarias:
+**Ambas computadoras — Terminal 1**
+
+Instalar las dependencias necesarias:
 
 ```bash
-sudo apt update
-sudo apt install build-essential openmpi-bin libopenmpi-dev openssh-server
+sudo apt install build-essential openmpi-bin libopenmpi-dev openssh-server python3-matplotlib
 sudo service ssh start
 ```
 
-Verificar las versiones de las herramientas:
-
-```bash
-gcc --version
-mpirun --version
-```
-
-Actualizar y compilar el repositorio en ambas computadoras.
-
-Se recomienda utilizar la misma versión de Open MPI, la misma versión del código fuente y la misma ruta absoluta del repositorio en ambas computadoras.
-
-#### Configuración de la red
-
-Obtener las direcciones IP de ambas computadoras:
+Obtener la dirección IP de cada computadora:
 
 ```bash
 hostname -I
 ```
 
-Verificar la conectividad desde la computadora A:
+Desde la raíz del repositorio, compilar el proyecto:
 
 ```bash
-ping -c 4 192.168.1.11
+make
 ```
 
-Verificar la conectividad desde la computadora B:
+Ambas computadoras deben utilizar la misma versión del proyecto, versiones compatibles de Open MPI y la misma ruta absoluta del repositorio.
 
-```bash
-ping -c 4 192.168.1.10
-```
+### 5.2. Configuración de SSH
 
-Desde la computadora A, generar una clave SSH si no existe una previamente:
+**Computadora A — Terminal 1**
+
+Generar una clave SSH si no existe previamente:
 
 ```bash
 ssh-keygen -t ed25519
 ```
 
-Copiar la clave pública a la computadora B:
+Copiar la clave a la computadora B:
 
 ```bash
 ssh-copy-id usuario@192.168.1.11
 ```
 
-Comprobar que la conexión funciona sin solicitar contraseña:
+Comprobar la conexión:
 
 ```bash
 ssh usuario@192.168.1.11 hostname
 ```
 
-Sustituir `usuario` por el nombre de usuario de la computadora B. Si los usuarios de ambas computadoras son diferentes, configurar SSH para que MPI utilice el usuario remoto correspondiente.
+Sustituir `usuario` por el nombre de usuario de la computadora B. La conexión debe funcionar sin solicitar contraseña. Si los nombres de usuario son diferentes, configurar el usuario remoto mediante SSH.
 
-#### Configuración de los nodos MPI
+Para obtener `usuario`:
+```bash
+whoami
+```
 
-Crear el archivo `hosts.txt` en la raíz del repositorio de la computadora A:
+Para obtener `hostname`:
+```bash
+hostname
+```
+
+### 5.3. Configuración de MPI
+
+**Computadora A — Terminal 1**
+
+Crear un archivo llamado `hosts.txt` en la raíz del repositorio con el siguiente contenido:
 
 ```text
 192.168.1.10 slots=2
 192.168.1.11 slots=1
 ```
+```bash
+printf "192.168.1.10 slots=2\n192.168.1.11 slots=1\n" > hosts.txt
+```
 
-Verificar la distribución de los procesos MPI:
+Comprobar que MPI puede ejecutar procesos en ambas computadoras:
 
 ```bash
 mpirun --hostfile hosts.txt --map-by slot --rank-by slot -np 3 hostname
 ```
 
-La salida debe mostrar dos procesos ejecutándose en la computadora A y uno en la computadora B. El orden de impresión puede variar.
+Deben aparecer dos procesos en la computadora A y uno en la computadora B.
 
-#### Inicio del clúster
+### 5.4. Inicio del clúster
 
-Desde la computadora A, ejecutar:
+**Computadora A — Terminal 1 (servidor)**
 
 ```bash
 mpirun --hostfile hosts.txt --map-by slot --rank-by slot --display-map -np 3 ./build/brokerd 9000 data_multi
 ```
 
-El argumento `--display-map` permite visualizar la distribución de los procesos MPI entre las computadoras.
+Mantener esta terminal abierta durante todas las pruebas.
 
-Desde la computadora B, comprobar que el broker remoto se encuentra en ejecución:
+**Computadora B — Terminal 1**
 
-```bash
-ps -ef | grep '[b]rokerd'
-```
+No es necesario ejecutar ningún comando adicional para iniciar el broker, ya que MPI se encarga de iniciarlo remotamente.
 
-Verificar que el broker escucha en el puerto correspondiente:
+### 5.5. Prueba multinodo
 
-```bash
-ss -ltnp | grep 9002
-```
+**Computadora A — Terminal 2 (cliente)**
 
-No es necesario iniciar manualmente el servidor en la computadora B, ya que MPI se encarga de ejecutar los procesos remotos.
-
-#### Prueba de producción, consumo y replicación
-
-Desde una segunda terminal de la computadora A, ejecutar:
+Ejecutar una prueba con dos productores, dos consumidores, tres particiones y factor de replicación de dos:
 
 ```bash
-./build/mbbench --brokers 192.168.1.10:9000,192.168.1.10:9001,192.168.1.11:9002 --topic prueba_multinodo --group grupo_multinodo --create-topic --partitions 3 --replication 2 --producers 2 --consumers 2 --messages 100 --size 128 --acks all --repeat 1 --env multinodo --scenario prueba_multinodo --csv multinodo.csv
+./build/mbbench --brokers 192.168.1.10:9000,192.168.1.10:9001,192.168.1.11:9002 --topic prueba_multinodo --group grupo_multinodo --create-topic --partitions 3 --replication 2 --producers 2 --consumers 2 --messages 100 --size 128 --acks all --repeat 1 --env multinodo --csv multinodo.csv
 ```
-
-Configuración de la prueba:
-
-| Parámetro | Valor |
-|---|---|
-| Computadoras físicas | 2 |
-| Brokers | 3 |
-| Particiones | 3 |
-| Factor de replicación | 2 |
-| Productores | 2 |
-| Consumidores | 2 |
-| Mensajes por productor | 100 |
-| Tamaño del payload | 128 bytes |
-| Nivel de confirmación | ACK all |
-| Repeticiones | 1 |
-| Mensajes totales | 200 |
 
 Resultados esperados:
 
-- 200 mensajes producidos correctamente.
-- 200 mensajes consumidos correctamente.
-- Cero errores de producción.
-- Cero errores de consumo.
-- Replicación de mensajes entre brokers ubicados en computadoras diferentes.
-- Generación del archivo `multinodo.csv` con las métricas obtenidas.
+- 200 mensajes producidos.
+- 200 mensajes consumidos.
+- Cero errores de producción y consumo.
+- Replicación entre brokers de diferentes computadoras.
 
-Utilizar nombres de tópicos y grupos nuevos si se desea repetir la prueba sin interferencia de datos anteriores.
+**Computadora B — Terminal 1**
 
-#### Verificación del almacenamiento remoto
-
-Desde la computadora B, consultar los archivos persistidos por el broker remoto:
+Comprobar que el broker remoto ha almacenado información:
 
 ```bash
 find data_multi -type f
 ```
 
-Consultar el espacio utilizado por el almacenamiento:
+### 5.6. Experimentos de rendimiento
+
+**Computadora A — Terminal 2 (cliente)**
+
+Realizar los experimentos de la sección 7.3, sustituyendo las opciones `--port` y `--cluster` por las direcciones de los brokers mediante `--brokers`.
+
+Por ejemplo, para realizar cinco repeticiones del escenario de tres brokers:
 
 ```bash
-du -ah data_multi
+make bench ENV=multinodo CSV=escala_brokers_multi.csv EXPERIMENT=escala_brokers BENCH_ARGS="--brokers 192.168.1.10:9000,192.168.1.10:9001,192.168.1.11:9002 --topic escala_b3_multi --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5"
 ```
 
-Esto permite comprobar que el broker remoto participa en el almacenamiento distribuido de los mensajes.
+El comando genera el archivo CSV y actualiza las gráficas correspondientes en el directorio `metrics`.
 
-#### Medición de rendimiento multinodo
+Para el experimento de escalamiento de brokers, iniciar el servidor con las siguientes configuraciones:
 
-Para obtener resultados experimentales con cinco repeticiones, ejecutar:
+| Brokers | Computadora A | Computadora B |
+|---|---|---|
+| 1 | Broker 0 | — |
+| 2 | Broker 0 | Broker 1 |
+| 3 | Brokers 0 y 1 | Broker 2 |
+
+**Un broker:**
 
 ```bash
-./build/mbbench --brokers 192.168.1.10:9000,192.168.1.10:9001,192.168.1.11:9002 --topic bench_multinodo --group grupo_bench_multinodo --create-topic --partitions 3 --replication 2 --producers 2 --consumers 2 --messages 100 --size 128 --acks all --repeat 5 --env multinodo --scenario bench_multinodo --csv rendimiento_multinodo.csv
+mpirun -np 1 ./build/brokerd 9000 data_multi_b1
 ```
 
-Consultar los resultados:
+**Dos brokers:**
 
 ```bash
-cat rendimiento_multinodo.csv
+mpirun --hostfile hosts.txt --map-by node --display-map -np 2 ./build/brokerd 9000 data_multi_b2
 ```
 
-Los resultados deben utilizarse para calcular las medianas de las métricas de rendimiento y compararlas con las obtenidas en el ambiente local bajo la misma configuración de carga.
+**Tres brokers:**
 
-#### Apagado del clúster
+```bash
+mpirun --hostfile hosts.txt --map-by slot --rank-by slot --display-map -np 3 ./build/brokerd 9000 data_multi
+```
 
-Desde la computadora A:
+Apagar el clúster antes de cambiar la cantidad de brokers. Comprobar la distribución de los ranks y utilizar las direcciones correspondientes en `--brokers`.
+
+### 5.7. Apagado del clúster
+
+**Computadora A — Terminal 2 (cliente)**
 
 ```bash
 ./build/mbcli --host 192.168.1.10 --port 9000 shutdown
 ```
 
-Comprobar desde la computadora B que el proceso remoto ha finalizado:
+Este comando finaliza todos los brokers del clúster.
 
-```bash
-ps -ef | grep '[b]rokerd'
-```
+### 5.8. Consideraciones
 
-#### Limpieza de los datos
-
-Una vez finalizadas las pruebas y respaldados los resultados, ejecutar en ambas computadoras:
-
-```bash
-rm -rf data_multi
-```
-
-Este comando elimina permanentemente los mensajes, metadatos y offsets almacenados durante las pruebas multinodo. No debe ejecutarse mientras el clúster se encuentre activo.
-
-#### Consideraciones y limitaciones
-
-- Ambas computadoras deben tener conectividad de red y versiones compatibles de Open MPI.
-- Los firewalls deben permitir las conexiones TCP del servidor y las comunicaciones requeridas por MPI.
-- En ambientes WSL2, puede ser necesaria una configuración adicional de red.
-- Las direcciones proporcionadas mediante `--brokers` deben estar ordenadas según los ranks MPI.
-- Para las pruebas multinodo se recomienda utilizar `mbbench`, ya que permite especificar la dirección IP y el puerto de cada broker.
-- El cliente `mbcli` presenta limitaciones al redireccionar solicitudes entre brokers ubicados en diferentes computadoras. Se recomienda utilizarlo principalmente para operaciones administrativas dirigidas al coordinador.
+- Utilizar una red privada que permita la comunicación TCP y MPI entre ambas computadoras.
+- Las direcciones de `--brokers` deben estar ordenadas según los ranks MPI.
+- Utilizar `mbbench` para las pruebas multinodo, debido a que `mbcli` presenta limitaciones al redireccionar solicitudes entre computadoras diferentes.
+- Mantener los mismos parámetros de carga en los experimentos locales y multinodo.
+- Utilizar nombres nuevos para los tópicos al repetir una prueba.
+- Conservar los archivos CSV y las gráficas obtenidas.
+- En WSL2 puede ser necesaria una configuración adicional de red.
 
 
 ## 6. Uso de mbcli
@@ -438,258 +414,234 @@ Esperar 200 mensajes producidos y consumidos si no hay errores. Revisar `err`, `
 
 ### 7.3. Experimentos obligatorios
 
-En esta sección se presentan los comandos necesarios para realizar los cuatro experimentos de rendimiento solicitados. Cada experimento debe realizarse tanto en un ambiente local como en un ambiente multinodo.
+Los siguientes experimentos permiten obtener las métricas de rendimiento solicitadas en el proyecto. Cada configuración se ejecuta cinco veces mediante la opción `--repeat 5`.
 
-Todos los experimentos utilizan la siguiente configuración base:
-
-| Parámetro | Valor |
-|---|---|
-| Repeticiones por configuración | 5 |
-| Mensajes por productor | 100 |
-| Tamaño del mensaje | 128 bytes |
-| Cantidad de claves | 256 |
-
-#### Preparación
-
-Antes de comenzar, ejecutar en la terminal de clientes:
-
-```bash
-mkdir -p resultados
-ENV=local
-RUN=$(date +%Y%m%d_%H%M%S)
-BROKERS=127.0.0.1:9000,127.0.0.1:9001,127.0.0.1:9002
-```
-
-Los resultados se almacenarán en el directorio `resultados`. La variable `RUN` permite generar nombres únicos para los tópicos y grupos de cada ejecución.
-
-La opción `--repeat 5 --create-topic` crea un tópico y un grupo independientes para cada repetición.
+Todos los experimentos deben realizarse tanto en un ambiente local como en un ambiente multinodo.
 
 #### Experimento 1: Escalamiento de brokers y particiones
 
-**Objetivo:** determinar cómo cambia el rendimiento al aumentar la cantidad de brokers y particiones.
+El objetivo es analizar cómo cambia el rendimiento al aumentar la cantidad de brokers y particiones, manteniendo la misma carga de productores y consumidores.
 
-##### A. Escalamiento de brokers
+**Escalamiento de brokers**
 
-| Brokers | Particiones | Replicación | Productores | Consumidores | ACK |
-|---|---|---|---|---|---|
-| 1 | 1 | 1 | 1 | 1 | 1 |
-| 2 | 2 | 1 | 1 | 1 | 1 |
-| 3 | 3 | 1 | 1 | 1 | 1 |
-
-En la terminal del servidor:
+Iniciar un clúster de un broker:
 
 ```bash
-N=1
-mpirun -np "$N" ./build/brokerd 9000 "data_escala_${N}"
+mpirun -np 1 ./build/brokerd 9000 data
 ```
 
-En la terminal de clientes:
+Ejecutar:
 
 ```bash
-N=1
-./build/mbbench --port 9000 --cluster "$N" --topic "e1_${RUN}_b${N}" --group "g1_${RUN}_b${N}" --create-topic --partitions "$N" --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --timeout 10000 --idle 3000 --env "$ENV" --scenario escala_brokers --csv "resultados/${ENV}_${RUN}_escala_brokers.csv"
+./build/mbbench --port 9000 --cluster 1 --topic escala_b1 --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_brokers.csv
 ```
 
-Apagar el servidor:
+Apagar el clúster:
 
 ```bash
 ./build/mbcli --port 9000 shutdown
 ```
 
-Repetir el procedimiento cambiando `N=1` por `N=2` y posteriormente por `N=3` en ambas terminales.
+Iniciar un clúster de dos brokers:
 
-##### B. Escalamiento de particiones
+```bash
+mpirun -np 2 ./build/brokerd 9000 data_b2
+```
 
-| Brokers | Particiones | Replicación | Productores | Consumidores | ACK |
-|---|---|---|---|---|---|
-| 3 | 1 | 1 | 1 | 1 | 1 |
-| 3 | 2 | 1 | 1 | 1 | 1 |
-| 3 | 3 | 1 | 1 | 1 | 1 |
-| 3 | 6 | 1 | 1 | 1 | 1 |
+Ejecutar:
+
+```bash
+./build/mbbench --port 9000 --cluster 2 --topic escala_b2 --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_brokers.csv
+```
+
+Apagar el clúster:
+
+```bash
+./build/mbcli --port 9000 shutdown
+```
 
 Iniciar un clúster de tres brokers:
 
 ```bash
-make run
+mpirun -np 3 ./build/brokerd 9000 data_b3
 ```
 
-En la terminal de clientes:
+Ejecutar:
 
 ```bash
-for P in 1 2 3 6; do
-    ./build/mbbench --brokers "$BROKERS" --topic "e1p_${RUN}_${P}" --group "g1p_${RUN}_${P}" --create-topic --partitions "$P" --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --timeout 10000 --idle 3000 --env "$ENV" --scenario escala_particiones --csv "resultados/${ENV}_${RUN}_escala_particiones.csv" || break
-done
+./build/mbbench --port 9000 --cluster 3 --topic escala_b3 --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_brokers.csv
 ```
 
 Mantener los tres brokers activos para los siguientes experimentos.
 
-#### Experimento 2: Costo de replicación y niveles de ACK
+**Escalamiento de particiones**
 
-**Objetivo:** determinar el impacto de la replicación y los niveles de confirmación sobre el rendimiento y la latencia.
-
-| Parámetro | Valores |
-|---|---|
-| Brokers | 3 |
-| Particiones | 3 |
-| Factor de replicación | 1, 2, 3 |
-| Productores | 1 |
-| Consumidores | 1 |
-| ACK | 0, 1, all |
-
-Ejecutar en la terminal de clientes:
+Ejecutar las pruebas con 1, 2, 3 y 6 particiones:
 
 ```bash
-for R in 1 2 3; do
-    for A in 0 1 all; do
-        ./build/mbbench --brokers "$BROKERS" --topic "e2_${RUN}_${R}_${A}" --group "g2_${RUN}_${R}_${A}" --create-topic --partitions 3 --replication "$R" --producers 1 --consumers 1 --messages 100 --size 128 --acks "$A" --repeat 5 --timeout 10000 --idle 3000 --env "$ENV" --scenario replicacion --csv "resultados/${ENV}_${RUN}_replicacion.csv" || break 2
-    done
-done
+./build/mbbench --port 9000 --cluster 3 --topic escala_p1 --create-topic --partitions 1 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_particiones.csv
 ```
 
-Se ejecutarán las nueve combinaciones posibles de replicación y ACK, con cinco repeticiones cada una.
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic escala_p2 --create-topic --partitions 2 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_particiones.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic escala_p3 --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_particiones.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic escala_p6 --create-topic --partitions 6 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv escala_particiones.csv
+```
+
+#### Experimento 2: Costo de replicación y niveles de ACK
+
+El objetivo es comparar el rendimiento y la latencia utilizando diferentes factores de replicación y niveles de confirmación.
+
+**Factor de replicación 1:**
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica1_ack0 --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 0 --repeat 5 --csv replicacion.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica1_ack1 --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv replicacion.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica1_ackall --create-topic --partitions 3 --replication 1 --producers 1 --consumers 1 --messages 100 --size 128 --acks all --repeat 5 --csv replicacion.csv
+```
+
+**Factor de replicación 2:**
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica2_ack0 --create-topic --partitions 3 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --acks 0 --repeat 5 --csv replicacion.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica2_ack1 --create-topic --partitions 3 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv replicacion.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica2_ackall --create-topic --partitions 3 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --acks all --repeat 5 --csv replicacion.csv
+```
+
+**Factor de replicación 3:**
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica3_ack0 --create-topic --partitions 3 --replication 3 --producers 1 --consumers 1 --messages 100 --size 128 --acks 0 --repeat 5 --csv replicacion.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica3_ack1 --create-topic --partitions 3 --replication 3 --producers 1 --consumers 1 --messages 100 --size 128 --acks 1 --repeat 5 --csv replicacion.csv
+```
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic replica3_ackall --create-topic --partitions 3 --replication 3 --producers 1 --consumers 1 --messages 100 --size 128 --acks all --repeat 5 --csv replicacion.csv
+```
 
 #### Experimento 3: Escalamiento de consumidores
 
-**Objetivo:** determinar cómo cambia el rendimiento al aumentar la cantidad de consumidores de un grupo.
+El objetivo es analizar el rendimiento al aumentar la cantidad de consumidores de un mismo grupo, incluyendo el caso en que existen más consumidores que particiones.
 
-| Brokers | Particiones | Replicación | Productores | Consumidores | ACK |
-|---|---|---|---|---|---|
-| 3 | 2 | 2 | 1 | 1 | all |
-| 3 | 2 | 2 | 1 | 2 | all |
-| 3 | 2 | 2 | 1 | 3 | all |
-
-Ejecutar en la terminal de clientes:
+**Un consumidor:**
 
 ```bash
-for C in 1 2 3; do
-    ./build/mbbench --brokers "$BROKERS" --topic "e3_${RUN}_${C}" --group "g3_${RUN}_${C}" --create-topic --partitions 2 --replication 2 --producers 1 --consumers "$C" --messages 100 --size 128 --acks all --repeat 5 --timeout 15000 --idle 3000 --env "$ENV" --scenario escala_consumidores --csv "resultados/${ENV}_${RUN}_escala_consumidores.csv" || break
-done
+./build/mbbench --port 9000 --cluster 3 --topic escala_c1 --create-topic --partitions 2 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --acks all --repeat 5 --timeout 15000 --csv escala_consumidores.csv
 ```
 
-El último escenario permite observar qué sucede cuando existen más consumidores que particiones. En este caso, uno de los consumidores quedará sin una partición asignada.
+**Dos consumidores:**
 
-Este escenario también puede alcanzar el límite de conexiones atendidas por los workers del coordinador. Si ocurre, debe registrarse como parte de los resultados.
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic escala_c2 --create-topic --partitions 2 --replication 2 --producers 1 --consumers 2 --messages 100 --size 128 --acks all --repeat 5 --timeout 15000 --csv escala_consumidores.csv
+```
+
+**Tres consumidores:**
+
+```bash
+./build/mbbench --port 9000 --cluster 3 --topic escala_c3 --create-topic --partitions 2 --replication 2 --producers 1 --consumers 3 --messages 100 --size 128 --acks all --repeat 5 --timeout 15000 --csv escala_consumidores.csv
+```
+
+En el último caso, uno de los consumidores queda sin una partición asignada. Si se alcanza el límite de conexiones atendidas por los workers, debe registrarse como una limitación del sistema.
 
 #### Experimento 4: Clave caliente
 
-**Objetivo:** analizar el impacto de concentrar la mayoría de los mensajes en una misma partición.
+El objetivo es comparar una distribución normal de mensajes con una distribución en la que la mayoría de los mensajes se concentran en una misma partición.
 
-| Parámetro | Distribución normal | Clave caliente |
-|---|---|---|
-| Brokers | 3 | 3 |
-| Particiones | 3 | 3 |
-| Replicación | 2 | 2 |
-| Productores | 1 | 1 |
-| Consumidores | 1 | 1 |
-| ACK | all | all |
-| Probabilidad de clave caliente | 0% | 90% |
-
-Ejecutar en la terminal de clientes:
+**Distribución normal:**
 
 ```bash
-for H in 0 0.9; do
-    ./build/mbbench --brokers "$BROKERS" --topic "e4_${RUN}_${H}" --group "g4_${RUN}_${H}" --create-topic --partitions 3 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --keys 256 --hot-key-ratio "$H" --acks all --repeat 5 --timeout 10000 --idle 3000 --env "$ENV" --scenario clave_caliente --csv "resultados/${ENV}_${RUN}_clave_caliente.csv" || break
-done
+./build/mbbench --port 9000 --cluster 3 --topic claves_normal --create-topic --partitions 3 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --keys 256 --hot-key-ratio 0 --acks all --repeat 5 --csv clave_caliente.csv
 ```
 
-La proporción real de mensajes asociados a la clave caliente puede variar debido a la generación aleatoria de claves.
-
-#### Repetir los experimentos en multinodo
-
-Configurar e iniciar el ambiente multinodo siguiendo las instrucciones de la sección 5.
-
-En la terminal de clientes, cambiar las siguientes variables:
+**Distribución con clave caliente (90%):**
 
 ```bash
-ENV=multinodo
-RUN=$(date +%Y%m%d_%H%M%S)
-BROKERS=192.168.1.10:9000,192.168.1.10:9001,192.168.1.11:9002
+./build/mbbench --port 9000 --cluster 3 --topic claves_caliente --create-topic --partitions 3 --replication 2 --producers 1 --consumers 1 --messages 100 --size 128 --keys 256 --hot-key-ratio 0.9 --acks all --repeat 5 --csv clave_caliente.csv
 ```
 
-Sustituir las direcciones IP por las correspondientes a las computadoras utilizadas.
 
-Los experimentos 1B, 2, 3 y 4 pueden ejecutarse utilizando los mismos comandos anteriores.
+#### Finalización
 
-Para el experimento 1A, iniciar el clúster con las siguientes distribuciones:
-
-| Brokers | Computadora A | Computadora B |
-|---|---|---|
-| 1 | Broker 0 | Ninguno |
-| 2 | Broker 0 | Broker 1 |
-| 3 | Brokers 0 y 1 | Broker 2 |
-
-El escenario de un broker funciona como referencia para calcular el speedup.
-
-En cada caso, sustituir `--port 9000 --cluster "$N"` por `--brokers "$BROKERS"` y configurar la variable `BROKERS` según la distribución real de los ranks MPI.
-
-Mantener los demás parámetros iguales para que los resultados sean comparables entre ambos ambientes.
-
-#### Finalización y resultados
-
-Una vez finalizados los experimentos, apagar el clúster.
-
-En ambiente local:
+Apagar el clúster local:
 
 ```bash
 ./build/mbcli --port 9000 shutdown
 ```
 
-En ambiente multinodo:
+Conservar los archivos CSV, las salidas de consola y las características de las computadoras utilizadas. Ejecutar los experimentos individualmente y utilizar nombres nuevos para los tópicos si es necesario repetir alguna prueba.
 
+#### Generación de gráficos
+Ejecutar estos comandos para cada archivo csv:
 ```bash
-./build/mbcli --host 192.168.1.10 --port 9000 shutdown
+make metrics CSV=escala_brokers.csv EXPERIMENT=escala_brokers
+make metrics CSV=escala_particiones.csv EXPERIMENT=escala_particiones
+make metrics CSV=escala_consumidores.csv EXPERIMENT=escala_consumidores
+make metrics CSV=replicacion.csv EXPERIMENT=replicacion
+make metrics CSV=clave_caliente.csv EXPERIMENT=clave_caliente
 ```
 
-Consultar los archivos generados:
+### 7.4. Interpretación de los resultados
 
-```bash
-ls -lh resultados/
-```
+Los archivos CSV generados por `mbbench` contienen la configuración y las métricas obtenidas en cada ejecución.
 
-Cada ambiente generará cinco archivos CSV:
-
-| Archivo | Contenido |
+| Campo | Descripción |
 |---|---|
-| `*_escala_brokers.csv` | Escalamiento de brokers. |
-| `*_escala_particiones.csv` | Escalamiento de particiones. |
-| `*_replicacion.csv` | Replicación y niveles de ACK. |
-| `*_escala_consumidores.csv` | Escalamiento de consumidores. |
-| `*_clave_caliente.csv` | Distribución normal y clave caliente. |
+| `brokers` | Cantidad de brokers. |
+| `partitions` | Cantidad de particiones. |
+| `replication` | Factor de replicación. |
+| `threads` | Cantidad de productores. |
+| `consumers` | Cantidad de consumidores. |
+| `acks` | Nivel de confirmación. |
+| `ok` | Operaciones de producción exitosas según el ACK utilizado. |
+| `err` | Errores de producción. |
+| `consumed` | Mensajes consumidos. |
+| `consumer_errors` | Errores de consumo. |
+| `total_ms` | Duración de la producción. |
+| `throughput_msg_s` | Mensajes producidos por segundo. |
+| `consumer_msg_s` | Mensajes consumidos por segundo. |
+| `avg_latency_ms` | Latencia promedio. |
+| `max_latency_ms` | Latencia máxima. |
+| `p50_ms` | Mediana de la latencia. |
+| `p99_ms` | Percentil 99 de la latencia. |
+| `redirects` | Cantidad de redirecciones. |
+| `hot_key_ratio` | Probabilidad de utilizar la clave caliente. |
+| `repetition` | Número de repetición. |
+| `env` | Ambiente de ejecución. |
 
-#### Resumen de las mediciones
+Para cada configuración se debe calcular la mediana de las cinco repeticiones.
 
-| Experimento | Configuraciones | Repeticiones | Mediciones |
-|---|---|---|---|
-| Escalamiento de brokers | 3 | 5 | 15 |
-| Escalamiento de particiones | 4 | 5 | 20 |
-| Replicación y ACK | 9 | 5 | 45 |
-| Escalamiento de consumidores | 3 | 5 | 15 |
-| Clave caliente | 2 | 5 | 10 |
-| **Total por ambiente** | **21** | | **105** |
-| **Total en ambos ambientes** | **42** | | **210** |
+El rendimiento de producción se utiliza para analizar el escalamiento de brokers y particiones, mientras que el rendimiento de consumo se utiliza para analizar el escalamiento de consumidores.
 
-#### Recomendaciones
+A partir del rendimiento obtenido se calculan las siguientes métricas:
 
-- No ejecutar varios experimentos simultáneamente.
-- Mantener la misma configuración de carga en ambos ambientes.
-- Guardar los CSV y las salidas de consola.
-- Registrar las características de las computadoras utilizadas.
-- Si una ejecución falla, conservar su evidencia y repetirla con nombres de tópicos y grupos nuevos.
-- Utilizar la mediana de las cinco repeticiones para el análisis de rendimiento.
+- Speedup: S(n) = X(n) / X(1).
+- Eficiencia: E(n) = S(n) / n.
+- Ley de Amdahl: S(n) = 1 / ((1 - f) + f/n).
 
-### 7.4. Interpretación del CSV
+Donde X(n) representa el rendimiento con n recursos y f representa la fracción paralelizable.
 
-| Campos | Interpretación |
-|---|---|
-| `topic,threads,messages_per_thread,payload_size,acks` | Configuración de productores; all se registra como -1 |
-| `total_msgs,ok,err,total_ms` | Intentos, éxitos según ACK, errores y duración de producción |
-| `throughput_msg_s,mb_s` | Rendimiento de producción y tasa de bytes |
-| `avg_latency_ms,max_latency_ms,p50_ms,p99_ms` | Latencias de producción; ACK 0 mide envío, no confirmación |
-| `consumers,consumed,consumer_msg_s,consumer_errors` | Carga, rendimiento y errores de consumo |
-| `brokers,partitions,replication,hot_key_ratio` | Configuración del escenario |
-| `repetition,env,redirects,scenario` | Repetición, ambiente, redirecciones y etiqueta |
-
-Calcular la mediana de cada métrica sobre las cinco corridas válidas, no el promedio de percentiles. Usar throughput de producción para escalamiento de brokers/particiones y `consumer_msg_s` para escalamiento de consumidores. Speedup S(n)=X(n)/X(1), eficiencia E(n)=S(n)/n y Amdahl S(n)=1/((1-f)+f/n). Estimar f a partir de los datos y discutir las limitaciones del modelo; no forzar una interpretación si el ajuste no es físicamente razonable. Comparar ACK y clave caliente mediante rendimiento y latencia; distinguir los parámetros que no representan recursos paralelos.
+Para los experimentos de replicación y clave caliente se comparan principalmente el rendimiento y la latencia. En las pruebas con `acks=0`, la latencia corresponde al envío del mensaje y no a su confirmación por parte del broker.
 
 ## 8. Demostración en vivo
 
