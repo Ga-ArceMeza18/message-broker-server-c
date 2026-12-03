@@ -575,9 +575,9 @@ static int apply_retention_locked(partition_log_t* log) {
         && log->segments[1].base_offset <= log->high_watermark) {
         segment_t old = log->segments[0];
 
-        // Se saca del índice con segments_lock en modo escritura: espera a que
-        // terminen los lectores que están usando el segmento, y los que lleguen
-        // después ya no lo encuentran y reciben LOG_ERR_OFFSET
+        // espera a que erminen los lectores que están usando el segmento
+        // y los que lleguen después ya no lo encuentran y reciben LOG_ERR_OFFSET
+        
         pthread_rwlock_wrlock(&log->segments_lock);
         memmove(&log->segments[0], &log->segments[1], (size_t)(log->num_segments - 1) * sizeof(segment_t));
         log->num_segments--;
