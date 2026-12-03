@@ -58,3 +58,5 @@ dkms.conf
 /bin
 /build
 /data
+/data_b2
+/data_b3
