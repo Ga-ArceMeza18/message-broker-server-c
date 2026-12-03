@@ -1,0 +1,4 @@
+computadora,brokers,throughput,speedup,eficiencia,amdahl,fraccion_paralela
+Kabre,1,12.31,1.0,100.0,,-0.004500537142402461
+Kabre,2,12.3,0.9992,49.9594,,-0.004500537142402461
+Kabre,3,12.26,0.9959,33.1979,,-0.004500537142402461

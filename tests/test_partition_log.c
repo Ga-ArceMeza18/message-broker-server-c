@@ -561,8 +561,6 @@ static bool test_retention_deletes_old_segments(void) {
     message_t msg;
     int count = 0;
 
-    // Sin segment_bytes el log usaría 1 MiB, más que el límite, así que los
-    // achica a la mitad del límite (300 bytes)
     log_config_t config = {0, false, 600};
 
     bool ok = log_open(&log, dir, &config) == LOG_OK;

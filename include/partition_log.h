@@ -39,12 +39,6 @@ typedef struct {
     long retention_bytes; // máximo de bytes de la partición, 0 es sin límite
 } log_config_t;
 
-// Retención: cuando la partición pasa de retention_bytes se borran sus
-// segmentos más viejos completos. Nunca se borra el segmento actual ni mensajes
-// por encima del high watermark. Los offsets no se reutilizan, el log solo
-// avanza su log_start_offset, y leer un offset borrado da LOG_ERR_OFFSET.
-// Si retention_bytes es menor que segment_bytes, los segmentos se achican a la
-// mitad de retention_bytes, porque si no nunca habría un segmento viejo que borrar
 
 typedef struct partition_log partition_log_t;
 

@@ -1953,8 +1953,8 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
     long offset = request->from_beginning ? start : request->offset;
     long hw = log_high_watermark(partition->log);
 
-    // Política de retención: si el offset pedido ya se borró, se sigue desde el
-    // primer offset disponible. response->offset dice desde dónde se leyó
+    // Si el offset pedido ya se borró, se sigue desde el primer offset disponible
+    // response->offset dice desde dónde se leyó
     bool skipped = offset < start;
 
     if (skipped) {
@@ -2001,7 +2001,7 @@ static void handle_fetch(broker_t *broker, int fd, const request_t *request, res
 
     if (skipped) {
         snprintf(response->text_info, sizeof(response->text_info),
-            "Offset %ld deleted by retention; message fetched at first available offset %ld",
+            "Offset %ld deleted by retention, message fetched at first available offset %ld",
             request->offset, msg.offset);
     } else {
         snprintf(response->text_info, sizeof(response->text_info), "Message fetched at offset %ld", msg.offset);
